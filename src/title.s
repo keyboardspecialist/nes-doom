@@ -92,7 +92,7 @@ show_title:
     bpl @next_vblank
     jsr @read_pad
     lda joy1
-    and #$08
+    and #$09            ; Start ($08) or A ($01) begins gameplay
     beq @wait_start
 
     ; Start was sampled in vblank. Restore the reset-time state expected by
@@ -154,7 +154,8 @@ show_title:
     ldx #8
 @read_bit:
     lda $4016
-    lsr
+    and #$03            ; support standard NES (bit 0) and Famicom ext (bit 1)
+    cmp #$01
     ror joy1
     dex
     bne @read_bit

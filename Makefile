@@ -57,7 +57,7 @@ obj-m2/%.o: assets/build/%.s | obj-m2
 obj-e1m1/map.o: assets/build/e1m1-map.s | obj-e1m1
 	$(CA65) -g -D E1M1 -o $@ $<
 
-obj-e1m1/luts.o: assets/build/e1m1-luts.s | obj-e1m1
+obj-e1m1/luts.o: assets/build/e1m1-luts.s assets/build/e1m1-luts-cb.bin | obj-e1m1
 	$(CA65) -g -D E1M1 -o $@ $<
 
 obj-e1m1/tables.o: assets/build/tables.s | obj-e1m1
@@ -69,7 +69,7 @@ obj-e1m1/music_data.o: assets/build/e1m1-music.s | obj-e1m1
 obj-e1m1-full/map.o: assets/build/e1m1-full-map.s | obj-e1m1-full
 	$(CA65) -g -D E1M1 -D FULL_E1M1 -o $@ $<
 
-obj-e1m1-full/luts.o: assets/build/e1m1-full-luts.s | obj-e1m1-full
+obj-e1m1-full/luts.o: assets/build/e1m1-full-luts.s assets/build/e1m1-full-luts-cb.bin | obj-e1m1-full
 	$(CA65) -g -D E1M1 -D FULL_E1M1 -o $@ $<
 
 obj-e1m1-full/tables.o: assets/build/tables.s | obj-e1m1-full
@@ -107,11 +107,11 @@ assets/build/e1m1-full-map.s assets/build/texlist-full.json: tools/mapconv.py to
 assets/build/e1m1-music.s: tools/musicgen.py tools/wadlib.py $(WAD) | assets/build
 	$(PY) tools/musicgen.py --wad $(WAD) --lump D_E1M1 -o $@
 
-assets/build/chr-e1m1.bin assets/build/e1m1-luts.s: tools/tilegen.py tools/wadlib.py assets/build/texlist.json $(WAD)
+assets/build/chr-e1m1.bin assets/build/e1m1-luts.s assets/build/e1m1-luts-cb.bin: tools/tilegen.py tools/wadlib.py assets/build/texlist.json $(WAD)
 	$(PY) tools/tilegen.py --wad $(WAD) --texlist assets/build/texlist.json \
 	    -o assets/build/chr-e1m1.bin --luts assets/build/e1m1-luts.s
 
-assets/build/chr-e1m1-full.bin assets/build/e1m1-full-luts.s: tools/tilegen.py tools/wadlib.py assets/build/texlist-full.json $(WAD)
+assets/build/chr-e1m1-full.bin assets/build/e1m1-full-luts.s assets/build/e1m1-full-luts-cb.bin: tools/tilegen.py tools/wadlib.py assets/build/texlist-full.json $(WAD)
 	$(PY) tools/tilegen.py --wad $(WAD) --texlist assets/build/texlist-full.json \
 	    -o assets/build/chr-e1m1-full.bin --luts assets/build/e1m1-full-luts.s
 

@@ -64,8 +64,7 @@ spr_x       = $3E   ; projected, grid-aligned origin
 spr_y       = $3F   ; projected, grid-aligned floor baseline
 
 ; --- bsp/render $40-$5F ---
-node_ptr    = $40
-seg_ptr     = $42
+open_mask   = $40   ; 4-byte 32-bit bitmask: bit c = 1 while column c is open
 tx1         = $44   ; s7.8 camera-space
 tz1         = $46
 tx2         = $48
@@ -100,6 +99,8 @@ nmi_hud_ones  = $78
 nmi_glyph_ptr = $79 ; 16-bit; NMI-only
 joy_latched   = $7B ; direction presses accumulated by NMI until a render pass
 joy_render    = $7C ; stable direction snapshot used by update_cam
+seg_rom_ptr   = $7D ; 16-bit streaming pointer into current seg ROM bank
+seg_rom_bank  = $7F ; current seg ROM bank ($84/$85) for FULL_E1M1
 
 ; --- render frame state $50-$5F ---
 rf_t0       = $50

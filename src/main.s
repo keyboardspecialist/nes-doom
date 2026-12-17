@@ -354,8 +354,8 @@ mmc5_init:
     sta MMC5_PRG_A000   ; bank 1
     lda #$8E
     sta MMC5_PRG_C000   ; CODE
-    lda #$0F
-    sta MMC5_PRG_E000   ; FIXED (already there at power-on; be explicit)
+    lda #$FF
+    sta MMC5_PRG_E000   ; FIXED (last 8KB bank = PRG1F; already mapped at power-on)
 .ifdef E1M1
     ; Pages 256-261 hold the static world atlas; 262-263 are weapon frame 0.
     ; NMI changes only the final pair as the weapon animates.

@@ -90,6 +90,11 @@ push_run:
     lda #1                  ; NMI checks this before starting its own push
     sta push_active
     bit $2002               ; reset the $2006 write latch
+    lda #>PUSH_JMP          ; constant $80 across all column dispatches
+    sta push_vec+1
+    ldx front_buf
+    lda push_bank_tbl,x
+    sta MMC5_PRG_8000
 @loop:
     lda push_quota
     beq @out
@@ -101,9 +106,13 @@ push_run:
     lda front_buf
     eor #1
     sta front_buf
+    tax
+    lda push_bank_tbl,x
+    sta MMC5_PRG_8000
 .ifdef E1M1
     ; The old front buffer is now the renderer's back buffer. Give it the
     ; display set released when the previous frame completed.
+    lda front_buf
     eor #1
     tax
     lda oam_free_set
@@ -114,15 +123,10 @@ push_run:
     sta back_ready
     beq @loop               ; always taken
 @dopush:
-    ldx front_buf
-    lda push_bank_tbl,x
-    sta MMC5_PRG_8000
     lda push_col            ; vector = $8000 + schedule slot*3
     asl
     adc push_col
     sta push_vec
-    lda #>PUSH_JMP
-    sta push_vec+1
     jsr @indirect
     inc push_col
     lda push_col

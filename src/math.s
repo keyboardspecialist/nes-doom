@@ -7,10 +7,17 @@
 .include "zeropage.inc"
 .include "mmc5.inc"
 
+.ifndef E1M1
 .import atan_tbl, log2_mant, atan_log_tbl, recip_col_lo, recip_col_hi
 .export mul16u, mul16s, mul16s9, mul16s8u
 .export mul8u16u, mul8s16u, mul8s16s, mul16s16u
 .export atan2_hi, atan2_pg
+.else
+.import atan_tbl, recip_col_lo, recip_col_hi
+.export mul16u, mul16s, mul16s9, mul16s8u
+.export mul8u16u, mul8s16u, mul8s16s, mul16s16u
+.export atan2_pg
+.endif
 
 .segment "CODE"
 
@@ -60,36 +67,29 @@ mul16u:
 :   rts
 
 mul16s:
-    lda mul_a+1
-    eor mul_b+1
-    sta msign
+    jsr mul16u
     lda mul_a+1
     bpl :+
-    jsr neg_a
+    lda mul_r+2          ; unsigned(A)*unsigned(B) - (unsigned(B)<<16)
+    sec
+    sbc mul_b
+    sta mul_r+2
+    lda mul_r+3
+    sbc mul_b+1
+    sta mul_r+3
 :   lda mul_b+1
     bpl :+
-    jsr neg_b
-:   jsr mul16u
-    lda msign
-    bpl :+
-    ; negate 32-bit result
+    lda mul_r+2          ; ... - (unsigned(A)<<16)
     sec
-    lda #0
-    sbc mul_r
-    sta mul_r
-    lda #0
-    sbc mul_r+1
-    sta mul_r+1
-    lda #0
-    sbc mul_r+2
+    sbc mul_a
     sta mul_r+2
-    lda #0
-    sbc mul_r+3
+    lda mul_r+3
+    sbc mul_a+1
     sta mul_r+3
 :   rts
 
-; Signed 16 x unsigned 8.  Two MMC5 partials, then correct the unsigned
-; interpretation when A is negative.  mul_b+1 is ignored.
+; Signed 16 x unsigned 8 -> 24-bit result in mul_r+0..2 (all callers read +1/+2).
+; Two MMC5 partials, then correct unsigned interpretation when A is negative.
 mul16s8u:
     lda mul_a
     sta MMC5_MULT_A
@@ -108,17 +108,12 @@ mul16s8u:
     lda MMC5_MULT_B
     adc #0
     sta mul_r+2
-    lda #0
-    sta mul_r+3
     lda mul_a+1
     bpl :+
     lda mul_r+2          ; unsigned(A)*B - (B<<16)
     sec
     sbc mul_b
     sta mul_r+2
-    lda mul_r+3
-    sbc #0
-    sta mul_r+3
 :   rts
 
 ; Signed 16 x unsigned 16.  Reuse the four-part core and correct negative A.
@@ -175,7 +170,7 @@ mul8s16u:
     sta mul_r+3
 :   rts
 
-; Signed 8 x signed 16.  Correct both unsigned operand interpretations.
+; Signed 8 x signed 16 -> 24-bit result in mul_r+0..2 (caller reads +1/+2).
 mul8s16s:
     jsr mul8u16u
     lda mul_a
@@ -187,26 +182,17 @@ mul8s16s:
     lda mul_r+2
     sbc mul_b+1
     sta mul_r+2
-    lda mul_r+3
-    sbc #0
-    sta mul_r+3
 :   lda mul_b+1
     bpl @s16done
     lda mul_r+2          ; subtract unsigned(A8)<<16
     sec
     sbc mul_a
     sta mul_r+2
-    lda mul_r+3
-    sbc #0
-    sta mul_r+3
-    lda mul_a
-    bpl @s16done
-    inc mul_r+3          ; both negative: restore the +2^24 cross term
 @s16done:
     rts
 
-; Signed 16 x signed 9 trig factor (-256..+256).  Cardinal values use exact
-; zero/shift paths; intermediate factors use the signed16 x unsigned8 core.
+; Signed 16 x signed 9 trig factor (-256..+256) -> 24-bit result in mul_r+0..2.
+; Negative factors use A*(B_u - 256) = mul16s8u(A, B_u) - (A << 8) (no 32-bit neg).
 mul16s9:
     lda mul_b+1
     beq @positive8
@@ -215,12 +201,15 @@ mul16s9:
     ; Negative table values are $FF01..$FFFF and $FF00 (-256).
     lda mul_b
     beq @minus256
-    eor #$FF
-    clc
-    adc #1
-    sta mul_b
     jsr mul16s8u
-    jmp neg_r
+    lda mul_r+1
+    sec
+    sbc mul_a
+    sta mul_r+1
+    lda mul_r+2
+    sbc mul_a+1
+    sta mul_r+2
+    rts
 @positive8:
     lda mul_b
     beq zero_r
@@ -229,51 +218,32 @@ mul16s9:
     lda mul_b
     beq :+
     jmp mul16s           ; defensive fallback outside the trig-table domain
-:
-    jsr shift8_r
+:   lda #0
+    sta mul_r
+    lda mul_a
+    sta mul_r+1
+    lda mul_a+1
+    sta mul_r+2
     rts
 @minus256:
-    jsr shift8_r
-    jmp neg_r
+    lda #0
+    sta mul_r
+    sec
+    sbc mul_a
+    sta mul_r+1
+    lda #0
+    sbc mul_a+1
+    sta mul_r+2
+    rts
 
 zero_r:
     lda #0
     sta mul_r
     sta mul_r+1
     sta mul_r+2
-    sta mul_r+3
     rts
 
-shift8_r:
-    lda #0
-    sta mul_r
-    lda mul_a
-    sta mul_r+1
-    lda mul_a+1
-    sta mul_r+2
-    bpl :+
-    lda #$FF
-    bne :++
-:   lda #0
-:   sta mul_r+3
-    rts
-
-neg_r:
-    sec
-    lda #0
-    sbc mul_r
-    sta mul_r
-    lda #0
-    sbc mul_r+1
-    sta mul_r+1
-    lda #0
-    sbc mul_r+2
-    sta mul_r+2
-    lda #0
-    sbc mul_r+3
-    sta mul_r+3
-    rts
-
+.ifndef E1M1
 ; ---------------------------------------------------------------------------
 ; atan2_hi: angle of (rt_dx, rt_dy) in BAM high-byte units (256 per circle,
 ; CCW, 0 = +x). Fold into the first octant, then use the difference between
@@ -397,6 +367,7 @@ atan2_hi:
 @angle_zero:
     lda #0
     jmp angle_fold_base
+.endif
 
 ; angle_fold: A = ratio index (0..255) -> A = octant-folded angle, C clear.
 ; Uses at_sx/at_sy/at_sw set by the caller.
@@ -498,23 +469,3 @@ atan2_pg:
 @sat:
     lda #255
     jmp angle_fold
-
-neg_a:
-    sec
-    lda #0
-    sbc mul_a
-    sta mul_a
-    lda #0
-    sbc mul_a+1
-    sta mul_a+1
-    rts
-
-neg_b:
-    sec
-    lda #0
-    sbc mul_b
-    sta mul_b
-    lda #0
-    sbc mul_b+1
-    sta mul_b+1
-    rts

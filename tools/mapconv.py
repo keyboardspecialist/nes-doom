@@ -52,8 +52,19 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
         v1, v2, ulen, u0, tex, texl, front, back = seg[:8]
         vphase = seg[8] if len(seg) > 8 else 0
         vphase_l = seg[9] if len(seg) > 9 else 0
+        # Pack static Doom fake-contrast direction bias into unused bits 4..5 of
+        # tex_low: 0 = N/S (bright), 1 = diagonal, 2 = E/W (dark).
+        sdx = abs(verts[v2][0] - verts[v1][0])
+        sdy = abs(verts[v2][1] - verts[v1][1])
+        if sdy * 2 > sdx * 3:
+            dir_bias = 0
+        elif sdx * 2 > sdy * 3:
+            dir_bias = 2
+        else:
+            dir_bias = 1
+        texl_packed = (texl & 0x0F) | (dir_bias << 4)
         sdata += [v1 & 0xFF, vphase, v2 & 0xFF, vphase_l]
-        sdata += [ulen & 0xFF, u0 & 0xFF, tex, texl, front,
+        sdata += [ulen & 0xFF, u0 & 0xFF, tex, texl_packed, front,
                   0xFF if back is None else back]
         if full:
             sdata += [(v1 >> 8) & 0xFF, (v2 >> 8) & 0xFF]

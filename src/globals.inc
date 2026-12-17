@@ -89,6 +89,25 @@ LIFT_PHASE = $7830          ; quarter-speed fractional accumulator
 LIFT_WAIT = $7831
 LIFT_LAST_FRAME = $7832
 
+; Per-frame 128-entry unified camera-space vertex transform + lazy projection
+; cache in free WRAM Bank 0 ($7880-$78FF, $7A00-$7EFF, $7F80-$7FFF = 1,536 B).
+; Leaves $7F00-$7F12 completely untouched for audio.s!
+; Main-thread only; XC_STAMP cleared on cold boot and vang_gen wrap.
+; XC_FLAGS bits: 7=proj_valid, 6=in_front (tz>=WALL_NEAR), 5=off_left, 4=off_right, 3=near256.
+BBOX_REG_CULL = $7840       ; 9 bytes ($7840-$7848): bbox_cull region FOV flags
+XC_CX_HI  = $7880           ; 128B: cached projected screen column cx (hi)
+XC_STAMP  = $7A00           ; 128B: generation stamp (vang_gen)
+XC_TAG    = $7A80           ; 128B: unique tag = (v_lo & $80) | v_hi
+XC_TZ_LO  = $7B00           ; 128B: camera-space depth tz (lo)
+XC_TZ_HI  = $7B80           ; 128B: camera-space depth tz (hi)
+XC_TX_LO  = $7C00           ; 128B: camera-space lateral tx (lo)
+XC_TX_HI  = $7C80           ; 128B: camera-space lateral tx (hi)
+XC_FLAGS  = $7D00           ; 128B: projection & frustum classification bits
+XC_RZH_LO = $7D80           ; 128B: cached rzh_lookup(tz) (lo)
+XC_RZH_HI = $7E00           ; 128B: cached rzh_lookup(tz) (hi)
+XC_CX_LO  = $7E80           ; 128B: cached projected screen column cx (lo)
+XC_FRAC   = $7F80           ; 128B: cached 1/8-column projection fraction (0..7)
+
 ; Pusher code banks (PRG02/PRG03 mapped at $8000 via $5114; bit7 = ROM)
 PUSH_BANK_A = $82
 PUSH_BANK_B = $83
@@ -99,7 +118,9 @@ MAP_SEG0_BANK = $84
 MAP_SEG1_BANK = $85
 MAP_GEOM_BANK = $86
 DOOR_CODE_BANK = $8D
+EDGE_CODE_BANK = $9E    ; PRG1E at $A000: multi-row diagonal edge tracer
 HUD_CODE_BANK = $89
+CB_BANK_BASE = $90          ; PRG10..PRG19: Option C VQ codebook (10 x 8KB at $A000)
 
 ; Screen split: view rows 0-19 (lines 0-159), status bar rows 20-24 (lines
 ; 160-199), letterbox lines 200-240. A column costs ~410 cycles including
@@ -131,8 +152,15 @@ PF_CLIP   = 36      ; angle-gate clip half-angle: 32 (45 deg) + atan slack;
 ; CHR bank layout (must match tools/tilegen.py): variable banks for WAD
 ; textures, six banks per synthetic texture, then the flats/status bank.
 .ifdef E1M1
-FLAT_BANK = 60      ; WAD textures fill banks 0-59 (variable banks/texture)
-EDGE_BANK = 62      ; 128 sloped silhouette tiles (HUD sits at 61)
+SLOPE_TOP_BANK   = 0    ; Bayer sloped wall-to-black-ceiling silhouette + bevel
+SLOPE_BOT_COOL_0 = 1    ; Banks 1..8: exact floor-matched cool wall-to-floor
+SLOPE_BOT_WARM   = 9    ; Warm wall-to-floor dark AO contact-shadow silhouette
+SLOPE_TOP_NEAR   = 10   ; Cool wall-to-dithered-ceiling silhouette (rows 0..4)
+VQ_CHR_BASE      = 11   ; Banks 11..59: Option C BX3D VQ codebook (12,544 tiles)
+FLAT_BANK        = 60   ; Flats, portal slivers, and 10-level floor / 4-level ceil
+EDGE_BANK        = 62   ; Legacy sloped silhouette tiles (HUD sits at 61)
+FLOOR_GRAD_BASE  = 149  ; FLAT_BANK tiles 149..158 (10 smooth Bayer floor levels)
+CEIL_GRAD_BASE   = 159  ; FLAT_BANK tiles 159..162 (4 Bayer ceiling levels)
 SPRITE_CHR_PAGE = 256 ; first of eight 1KB 8x16 sprite pages
 WORLD_SPRITE_PAGE_COUNT = 6
 WEAPON_SPRITE_PAGE_FIRST = 6

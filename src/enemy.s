@@ -27,6 +27,7 @@ ENEMY_STEP = 16
 ENEMY_MOVE_PERIOD = 8
 ENEMY_ATTACK_PERIOD = 64
 ENEMY_RANGE_HI = 8
+ENEMY_AWAKE_HI = 16     ; 256 converted world units (640 Doom units)
 
 update_enemies:
 .ifdef FULL_E1M1
@@ -51,8 +52,30 @@ update_enemies:
     bne :+
     jmp @next
 :
-
+    ; Fast proximity gate: distant monsters (>256 world units) sleep instead
+    ; of burning BSP walks + polygon collision across the whole map.
     ldx enemy_slot
+    lda MONSTER_X_HI,x
+    sec
+    sbc px+1
+    bpl :+
+    eor #$FF
+    clc
+    adc #1
+:   cmp #ENEMY_AWAKE_HI
+    bcc :+
+    jmp @next
+:   lda MONSTER_Y_HI,x
+    sec
+    sbc py+1
+    bpl :+
+    eor #$FF
+    clc
+    adc #1
+:   cmp #ENEMY_AWAKE_HI
+    bcc :+
+    jmp @next
+:
     lda rf_t0
     sec
     sbc MONSTER_LAST_MOVE,x

@@ -21,12 +21,25 @@
 
 .import mul16u, mul16s, mul16s9, mul16s8u
 .import mul8u16u, mul8s16u, mul8s16s, mul16s16u
-.import atan2_hi, render_bsp, find_sector, find_subsector, load_seg
+.ifndef E1M1
+.import atan2_hi
+.endif
+.import render_bsp, find_sector, find_subsector, load_seg
+.import range_open
+.ifdef FULL_E1M1
+.import load_seg_rest
+.endif
 .import sin_lo, sin_hi, recipf_lo, recipf_hi
 .import recip_col_lo, recip_col_hi, light2_tbl, angcol_tbl
+.import clamp60_tbl, clamp_row_tbl, shl4_tbl, shr4_tbl, shr4_and7_tbl, shr5_tbl
+.import col_byte_tbl, col_nbit_tbl, floor_grad_lut, ceil_grad_lut, vstep_tbl
+.ifdef E1M1
+.import tex_style, light8_tbl
+.else
 .import slice_tile, slice_bank, tex_base_lo, tex_base_hi
 .import tex_max_class, tex_vperiod
 .import vhalf_ptr_lo, vhalf_ptr_hi
+.endif
 .import map_verts, sec_floor, sec_ceil, sec_light
 .import ss_first_lo, ss_first_hi, ss_count
 .import ceil_clip, floor_clip
@@ -55,15 +68,10 @@
 .endif
 
 .segment "BSS"
+.ifndef E1M1
 vang:    .res 256           ; per-vertex view angle (BAM hi-byte)
 vstamp:  .res 256           ; generation when this vertex was computed
 vflags:  .res 256           ; bit 7: too close for a reliable angle
-.ifdef FULL_E1M1
-hvang:       .res 8          ; direct-mapped cache for vertex indices >= 256
-hvindex_lo:  .res 8
-hvindex_hi:  .res 8
-hvstamp:     .res 8
-hvflags:     .res 8          ; bit 7: cached too-close result
 .endif
 move_dx:    .res 2
 move_dy:    .res 2
@@ -86,6 +94,9 @@ spr_exp_emitted: .res 1
 spr_monster:      .res 1
 spr_current_ss:   .res 1
 spr_frame:        .res 1
+pickup_last_x:    .res 2
+pickup_last_y:    .res 2
+pickup_valid:     .res 1
 .endif
 
 SPRITE_NEAR = 256           ; sprites retain the 16-unit projection cutoff
@@ -107,6 +118,32 @@ PORTAL_BOT_BASE = 83        ; 64 tiles: portal / wall strip / floor
 PORTAL_TOP_WRAP = 147       ; subpixel strip in fraction bucket 7
 PORTAL_BOT_WRAP = 148
 
+.ifdef E1M1
+; Option C zero-page aliases (reusing slice-LUT slots unused by Option C)
+seg_style    = sl_tex       ; mid/upper (ramp<<7 | tex_slot) from tex_style[]
+seg_style_l  = sl_tex_l     ; lower (ramp<<7 | tex_slot) from tex_style[]
+cur_style    = cur_tex      ; active wall part (ramp<<7 | tex_slot)
+seg_dir_bias = sl_mc        ; Doom fake-contrast bias (0=N/S bright, 1=diag, 2=E/W dark)
+wall_d       = cur_mc       ; Bayer density 0..3
+wall_d64     = slice_phase  ; pre-shifted wall_d << 6 ($00/$40/$80/$C0)
+wall_ex_hi   = exbyte       ; ExAttr bits 6..7 (ramp | pal_light)
+edge_top_d64 = phase_row    ; saved wall_d64 for top silhouette
+cur_row      = tile_base    ; active screen row inside emit_wall_run
+cb_nt_ptr    = sl_tp        ; 16-bit ptr to VQ nt[0..7] in $A000..$BFFF
+cb_bk_ptr    = sl_bp        ; 16-bit ptr to VQ bank[0..7] (cb_nt_ptr + $200)
+seg_sl_top   = sl_tp_l      ; per-seg top slope << 1 (0,2,4,6,8 for -2..+2)
+seg_sl_bot   = sl_tp_l+1    ; per-seg bot slope << 1 (0,2,4,6,8 for -2..+2)
+cb_bank_top  = sl_bp_l      ; PRG bank ($90..$99) for rows < 9
+cb_bank_mid  = sl_bp_l+1    ; PRG bank ($94..$95) for horizon rows 9..10
+cb_bank_bot  = cur_tp       ; PRG bank ($90..$99) for rows >= 11
+v_acc        = cur_tp+1     ; 8-bit vertical texture accumulator (0..255 -> 8 rows)
+v_step       = cur_bp       ; 8-bit vertical texture step per screen row
+raw_top      = cur_bp+1     ; unclipped top screen row of active wall part
+; Column-loop temporaries (valid inside @cols..@advance where tx1/tz1 are dead)
+ytop_next    = tx1          ; 16-bit: ytop_acc + ytop_step
+ybot_next    = tz1          ; 16-bit: ybot_acc + ybot_step
+.endif
+
 .segment "CODE"
 
 init_camera:
@@ -122,6 +159,8 @@ init_camera:
     sta pang
     lda #>PLAYER_ANG
     sta pang+1
+    lda #$FF
+    sta vang_gen            ; force full WRAM/BSS stamp clear on first frame
 .ifdef E1M1
     jsr init_doors
 .endif
@@ -228,22 +267,41 @@ render_frame:
     sta BUFA_EXPLOSION_SOUND,x
     jsr sprite_frame_begin
 .endif
-    ; Invalidate the angle cache with one generation increment.  On the rare
-    ; wrap, clear stamps so old generation 1 entries cannot become valid.
+    ; Precompute BBOX_REG_CULL[0..8]: 1 iff the entire camera-relative AABB
+    ; region is strictly outside the expanded view frustum (half-FOV = 38 BAM).
+    ldx #8
+@reg_cull_loop:
+    lda pang+1
+    sec
+    sbc reg_center_tbl,x
+    bpl :+
+    eor #$FF
+    clc
+    adc #1                  ; circular distance in 0..128
+:   cmp reg_thresh_tbl,x
+    lda #0
+    rol                     ; A = 1 if dist >= thresh (strictly outside!), else 0
+    sta BBOX_REG_CULL,x
+    dex
+    bpl @reg_cull_loop
+
+    ; Invalidate vertex cache with one generation increment.
+    ; On cold boot (vang_gen=$FF) and 255-frame wrap, clear stamp table.
     inc vang_gen
     bne @cache_ready
-    ldx #0
     lda #0
+.ifdef E1M1
+    ldx #127
+@clear_xcstamp:
+    sta XC_STAMP,x
+    dex
+    bpl @clear_xcstamp
+.else
+    ldx #0
 @clear_vstamp:
     sta vstamp,x
     inx
     bne @clear_vstamp
-.ifdef FULL_E1M1
-    ldx #7
-@clear_hvstamp:
-    sta hvstamp,x
-    dex
-    bpl @clear_hvstamp
 .endif
     inc vang_gen
 @cache_ready:
@@ -359,6 +417,497 @@ set_py_max:
     rts
 
 .segment "FIXED"
+
+; Region angular centers (BAM hi) and disjointness thresholds (half_w + 39)
+; for bbox_cull regions 0..8 (4 = inside, threshold 255 -> never culled).
+reg_center_tbl:
+    .byte 32, 64, 96, 0, 0, 128, 224, 192, 160
+reg_thresh_tbl:
+    .byte 71, 103, 71, 103, 255, 103, 71, 103, 71
+
+.ifdef E1M1
+.segment "LUT00"
+; ---------------------------------------------------------------------------
+; rot_cam: fused camera-space rotation (rt_dx, rt_dy) -> (ttz, ttx).
+;   ttz = (rt_dx*vcos + rt_dy*vsin) >> 8
+;   ttx = (rt_dx*vsin - rt_dy*vcos) >> 8
+; Cardinal angles (vcos==0 or vsin==0) run in 16..32 cycles with zero muls!
+; General angles fuse all 8 MMC5 partials with register retention (~215 cyc,
+; bit-for-bit identical to zdot + xdot, preserves vtmp and vmask).
+; ---------------------------------------------------------------------------
+rot_cam:
+    lda vcos
+    ora vcos+1
+    bne :+
+    jmp @card_ns
+:   lda vsin
+    ora vsin+1
+    bne :+
+    jmp @card_ew
+:   ; General angle: both vcos, vsin in [-255..+255] (hi byte is $00 or $FF)
+    ; Part 1: p1 = (rt_dx * vcos)>>8 -> ttz, p2 = (rt_dx * vsin)>>8 -> ttx
+    lda rt_dx
+    sta MMC5_MULT_A
+    lda vcos
+    sta MMC5_MULT_B
+    lda MMC5_MULT_B         ; hi(dx_lo * cos_lo)
+    sta ttz
+    lda vsin
+    sta MMC5_MULT_B         ; dx_lo retained!
+    lda MMC5_MULT_B         ; hi(dx_lo * sin_lo)
+    sta ttx
+    lda rt_dx+1
+    sta MMC5_MULT_A         ; vsin retained!
+    lda MMC5_MULT_A
+    clc
+    adc ttx
+    sta ttx
+    lda MMC5_MULT_B
+    adc #0
+    sta ttx+1
+    lda vcos
+    sta MMC5_MULT_B         ; dx_hi retained!
+    lda MMC5_MULT_A
+    clc
+    adc ttz
+    sta ttz
+    lda MMC5_MULT_B
+    adc #0
+    sta ttz+1
+    ; Signed corrections for rt_dx < 0
+    lda rt_dx+1
+    bpl @dx_pos
+    lda ttz+1
+    sec
+    sbc vcos
+    sta ttz+1
+    lda ttx+1
+    sec
+    sbc vsin
+    sta ttx+1
+@dx_pos:
+    ; Signed correction for vcos ($FFxx or $0100) and vsin ($FFxx or $0100)
+    lda vcos+1
+    beq @cos1_pos
+    bmi @cos1_neg
+    lda rt_dx               ; vcos == +256 ($0100): p1 = rt_dx
+    sta ttz
+    lda rt_dx+1
+    sta ttz+1
+    jmp @cos1_pos
+@cos1_neg:
+    lda ttz
+    sec
+    sbc rt_dx
+    sta ttz
+    lda ttz+1
+    sbc rt_dx+1
+    sta ttz+1
+@cos1_pos:
+    lda vsin+1
+    beq @sin1_pos
+    bmi @sin1_neg
+    lda rt_dx               ; vsin == +256 ($0100): p2 = rt_dx
+    sta ttx
+    lda rt_dx+1
+    sta ttx+1
+    jmp @sin1_pos
+@sin1_neg:
+    lda ttx
+    sec
+    sbc rt_dx
+    sta ttx
+    lda ttx+1
+    sbc rt_dx+1
+    sta ttx+1
+@sin1_pos:
+    ; Part 2: q1 = (rt_dy * vsin)>>8 -> rt_acc, q2 = (rt_dy * vcos)>>8 -> mul_r+1..2
+    lda rt_dy
+    sta MMC5_MULT_A
+    lda vsin
+    sta MMC5_MULT_B
+    lda MMC5_MULT_B         ; hi(dy_lo * sin_lo)
+    sta rt_acc
+    lda vcos
+    sta MMC5_MULT_B         ; dy_lo retained!
+    lda MMC5_MULT_B         ; hi(dy_lo * cos_lo)
+    sta mul_r+1
+    lda rt_dy+1
+    sta MMC5_MULT_A         ; vcos retained!
+    lda MMC5_MULT_A
+    clc
+    adc mul_r+1
+    sta mul_r+1
+    lda MMC5_MULT_B
+    adc #0
+    sta mul_r+2
+    lda vsin
+    sta MMC5_MULT_B         ; dy_hi retained!
+    lda MMC5_MULT_A
+    clc
+    adc rt_acc
+    sta rt_acc
+    lda MMC5_MULT_B
+    adc #0
+    sta rt_acc+1
+    ; Signed corrections for rt_dy < 0
+    lda rt_dy+1
+    bpl @dy_pos
+    lda rt_acc+1
+    sec
+    sbc vsin
+    sta rt_acc+1
+    lda mul_r+2
+    sec
+    sbc vcos
+    sta mul_r+2
+@dy_pos:
+    lda vsin+1
+    beq @sin2_pos
+    bmi @sin2_neg
+    lda rt_dy               ; vsin == +256 ($0100): q1 = rt_dy
+    sta rt_acc
+    lda rt_dy+1
+    sta rt_acc+1
+    jmp @sin2_pos
+@sin2_neg:
+    lda rt_acc
+    sec
+    sbc rt_dy
+    sta rt_acc
+    lda rt_acc+1
+    sbc rt_dy+1
+    sta rt_acc+1
+@sin2_pos:
+    lda vcos+1
+    beq @cos2_pos
+    bmi @cos2_neg
+    lda rt_dy               ; vcos == +256 ($0100): q2 = rt_dy
+    sta mul_r+1
+    lda rt_dy+1
+    sta mul_r+2
+    jmp @cos2_pos
+@cos2_neg:
+    lda mul_r+1
+    sec
+    sbc rt_dy
+    sta mul_r+1
+    lda mul_r+2
+    sbc rt_dy+1
+    sta mul_r+2
+@cos2_pos:
+    ; Combine: ttz = p1 + q1, ttx = p2 - q2
+    lda ttz
+    clc
+    adc rt_acc
+    sta ttz
+    lda ttz+1
+    adc rt_acc+1
+    sta ttz+1
+    lda ttx
+    sec
+    sbc mul_r+1
+    sta ttx
+    lda ttx+1
+    sbc mul_r+2
+    sta ttx+1
+    rts
+
+@card_ns:
+    lda vsin+1
+    bmi @card_s
+    ; North (vcos=0, vsin=+256): ttz = rt_dy, ttx = rt_dx
+    lda rt_dy
+    sta ttz
+    lda rt_dy+1
+    sta ttz+1
+    lda rt_dx
+    sta ttx
+    lda rt_dx+1
+    sta ttx+1
+    rts
+@card_s:
+    ; South (vcos=0, vsin=-256): ttz = -rt_dy, ttx = -rt_dx
+    sec
+    lda #0
+    sbc rt_dy
+    sta ttz
+    lda #0
+    sbc rt_dy+1
+    sta ttz+1
+    sec
+    lda #0
+    sbc rt_dx
+    sta ttx
+    lda #0
+    sbc rt_dx+1
+    sta ttx+1
+    rts
+
+@card_ew:
+    lda vcos+1
+    bmi @card_w
+    ; East (vcos=+256, vsin=0): ttz = rt_dx, ttx = -rt_dy
+    lda rt_dx
+    sta ttz
+    lda rt_dx+1
+    sta ttz+1
+    sec
+    lda #0
+    sbc rt_dy
+    sta ttx
+    lda #0
+    sbc rt_dy+1
+    sta ttx+1
+    rts
+@card_w:
+    ; West (vcos=-256, vsin=0): ttz = -rt_dx, ttx = rt_dy
+    sec
+    lda #0
+    sbc rt_dx
+    sta ttz
+    lda #0
+    sbc rt_dx+1
+    sta ttz+1
+    lda rt_dy
+    sta ttx
+    lda rt_dy+1
+    sta ttx+1
+    rts
+
+; ---------------------------------------------------------------------------
+; do_seg_same_slot: rare collision handler when (v1 & $7F) == (v2 & $7F).
+; Entered from do_seg with X = seg_a1 holding valid transformed v1.
+; Saves v1 into ZP (projecting it if in_front) before transforming v2 into X.
+; ---------------------------------------------------------------------------
+do_seg_same_slot:
+    lda XC_FLAGS,x
+    sta pf_c
+    and #$40
+    beq @ss_v1_noproj
+    jsr proj_vert
+    lda XC_RZH_LO,x
+    sta rzh1
+    lda XC_RZH_HI,x
+    sta rzh1+1
+    lda XC_CX_LO,x
+    sta cx1
+    lda XC_CX_HI,x
+    sta cx1+1
+    lda XC_FRAC,x
+    sta frac1
+@ss_v1_noproj:
+    lda XC_TZ_LO,x
+    sta tz1
+    lda XC_TZ_HI,x
+    sta tz1+1
+    lda XC_TX_LO,x
+    sta tx1
+    lda XC_TX_HI,x
+    sta tx1+1
+    ldy #2
+    jsr xform_vert          ; X = seg_a2 (overwrites slot with v2)
+    stx seg_a2
+    lda pf_c
+    ora XC_FLAGS,x
+    sta mtmp
+    and #$40
+    bne :+
+    rts                     ; BOTH behind WALL_NEAR
+:   lda pf_c
+    and XC_FLAGS,x
+    and #$30
+    beq :+
+    rts                     ; BOTH off_left or BOTH off_right
+:   lda mtmp
+    and #$08
+    bne :+
+    jmp @ss_both_front
+:   ; Exact camera-space backface: tx1*tz2 - tx2*tz1 < 0
+    lda XC_TZ_LO,x
+    sta tz2
+    sta mul_b
+    lda XC_TZ_HI,x
+    sta tz2+1
+    sta mul_b+1
+    lda XC_TX_LO,x
+    sta tx2
+    lda XC_TX_HI,x
+    sta tx2+1
+    lda tx1
+    sta mul_a
+    lda tx1+1
+    sta mul_a+1
+    jsr mul16s
+    lda mul_r
+    sta rt_acc
+    lda mul_r+1
+    sta rt_acc+1
+    lda mul_r+2
+    pha
+    lda mul_r+3
+    pha
+    lda tx2
+    sta mul_a
+    lda tx2+1
+    sta mul_a+1
+    lda tz1
+    sta mul_b
+    lda tz1+1
+    sta mul_b+1
+    jsr mul16s
+    lda rt_acc
+    sec
+    sbc mul_r
+    lda rt_acc+1
+    sbc mul_r+1
+    pla
+    tax
+    pla
+    sbc mul_r+2
+    txa
+    sbc mul_r+3
+    bmi :+
+    rts
+:   ldx seg_a2
+    lda pf_c
+    and XC_FLAGS,x
+    and #$40
+    beq :+
+    jmp @ss_both_front
+:   ; Exactly one endpoint behind WALL_NEAR
+.ifdef FULL_E1M1
+    jsr load_seg_rest
+.endif
+    ldy #4
+    lda (wall_ptr),y
+    sta ulen
+    iny
+    lda (wall_ptr),y
+    and #$3F
+    sta seg_texoff
+    lda #0
+    sta uacc
+    sta uend
+    lda seg_texoff
+    sta uacc+1
+    clc
+    adc ulen
+    sta uend+1
+    lda pf_c
+    and #$40
+    bne @ss_clip2
+    jmp do_seg_e1_clip1     ; v1 behind WALL_NEAR, v2 in slot seg_a2!
+@ss_clip2:
+    ; v2 behind WALL_NEAR; v1's rzh1/cx1/frac1 ALREADY in ZP!
+    lda #<WALL_NEAR
+    sec
+    sbc tz2
+    sta mul_a
+    lda #>WALL_NEAR
+    sbc tz2+1
+    sta mul_a+1
+    lda tz1
+    sec
+    sbc tz2
+    sta rt_acc
+    lda tz1+1
+    sbc tz2+1
+    sta rt_acc+1
+    jsr clip_frac
+    sta tclip
+    lda tx1
+    sec
+    sbc tx2
+    sta mul_a
+    lda tx1+1
+    sbc tx2+1
+    sta mul_a+1
+    lda tclip
+    sta mul_b
+    lda #0
+    sta mul_b+1
+    jsr mul16s8u
+    lda tx2
+    clc
+    adc mul_r+1
+    sta tx2
+    lda tx2+1
+    adc mul_r+2
+    sta tx2+1
+    lda ulen
+    sta mul_a
+    lda #0
+    sta mul_a+1
+    jsr mul16u
+    lda uend
+    sec
+    sbc mul_r
+    sta uend
+    lda uend+1
+    sbc mul_r+1
+    sta uend+1
+    lda #$FF
+    sta rzh2
+    sta mul_b
+    lda #$7F
+    sta rzh2+1
+    sta mul_b+1
+    lda tx2
+    sta mul_a
+    lda tx2+1
+    sta mul_a+1
+    jsr mul16s16u
+    lda mul_r+2
+    and #7
+    sta frac2
+    jsr shift3_cx
+    clc
+    adc #16
+    sta cx2
+    txa
+    adc #0
+    sta cx2+1
+    lda #1
+    sta vtmp
+    jmp do_seg_check_proj
+@ss_both_front:
+    ; v1's rzh1/cx1/frac1 ALREADY in ZP; project v2 from slot X
+    jsr proj_vert
+    lda XC_RZH_LO,x
+    sta rzh2
+    lda XC_RZH_HI,x
+    sta rzh2+1
+    lda XC_CX_LO,x
+    sta cx2
+    lda XC_CX_HI,x
+    sta cx2+1
+    lda XC_FRAC,x
+    sta frac2
+.ifdef FULL_E1M1
+    jsr load_seg_rest
+.endif
+    ldy #4
+    lda (wall_ptr),y
+    sta ulen
+    iny
+    lda (wall_ptr),y
+    and #$3F
+    sta seg_texoff
+    lda #0
+    sta uacc
+    sta uend
+    lda seg_texoff
+    sta uacc+1
+    clc
+    adc ulen
+    sta uend+1
+    lda #1
+    sta vtmp
+    jmp do_seg_check_proj
+
+.segment "FIXED"
+.endif
 
 step_forward:
     jsr half_view
@@ -926,14 +1475,13 @@ xdot:
 ; rzh = 524288/z.  The table covers 0..1023 world units; for 1024..2047,
 ; look up z/2 and halve the result instead of freezing distant perspective.
 rzh_lookup:
-    lda ttz
+    ldx ttz
+    lda shr4_tbl,x
+    ldx ttz+1
+    ora shl4_tbl,x
     sta tptr
-    lda ttz+1
+    lda shr4_tbl,x
     sta tptr+1
-    .repeat 4
-    lsr tptr+1
-    ror tptr
-    .endrepeat
     lda #0
     sta vtmp
 @rzh_norm:
@@ -1018,6 +1566,8 @@ shift3_cx:              ; hi16(mul_r) >> 3 signed -> A=lo X=hi
     rts
 
 mul_h_rzh:              ; A = h (SIGNED) -> A/X = (h * rzh1) >> 8, signed
+    ora #0
+    beq mh_zero
     sta mul_a
     lda rzh1
     sta mul_b
@@ -1029,7 +1579,12 @@ mul_h_rzh:              ; A = h (SIGNED) -> A/X = (h * rzh1) >> 8, signed
     rts
 
 mul_h_step:             ; A = h (SIGNED) -> A/X = (h * rzstep) >> 8, signed
+    ora #0
+    beq mh_zero
     sta mul_a
+    lda rzstep
+    ora rzstep+1
+    beq mh_zero
     lda rzstep
     sta mul_b
     lda rzstep+1
@@ -1037,6 +1592,10 @@ mul_h_step:             ; A = h (SIGNED) -> A/X = (h * rzstep) >> 8, signed
     jsr mul8s16s
     lda mul_r+1
     ldx mul_r+2
+    rts
+mh_zero:
+    lda #0
+    tax
     rts
 
 .ifdef E1M1
@@ -1106,6 +1665,32 @@ init_oam_set:
 ; has squared radius 65536, represented by carry from the 16-bit square sum.
 .segment "FIXED"
 collect_pickups:
+    lda pickup_valid
+    beq @scan_pickups
+    lda px
+    cmp pickup_last_x
+    bne @scan_pickups
+    lda px+1
+    cmp pickup_last_x+1
+    bne @scan_pickups
+    lda py
+    cmp pickup_last_y
+    bne @scan_pickups
+    lda py+1
+    cmp pickup_last_y+1
+    bne @scan_pickups
+    rts
+@scan_pickups:
+    lda #1
+    sta pickup_valid
+    lda px
+    sta pickup_last_x
+    lda px+1
+    sta pickup_last_x+1
+    lda py
+    sta pickup_last_y
+    lda py+1
+    sta pickup_last_y+1
     ldx #0
 @thing:
     cpx #<MAP_THING_COUNT
@@ -1367,15 +1952,15 @@ pickup_bits:
 ; offscreen death animations cannot wrap their byte-sized ages and replay.
 .segment "CODE"
 expire_explosions:
-    ldx #0
+    ldx #<MAP_THING_COUNT
+    beq @done
+    dex
 @thing:
-    cpx #<MAP_THING_COUNT
-    bcs @done
-    stx spr_thing
-    jsr thing_is_active
-    beq @next
-    ldy spr_thing
-    lda thing_kind,y
+    ; Fast-path: live barrels/monsters have THING_HEALTH != 0, and non-combat
+    ; pickups have kind != 3/4/13. Checking health first skips live actors in 6 cyc.
+    lda THING_HEALTH,x
+    bne @next
+    lda thing_kind,x
     cmp #3
     beq @dead_kind
     cmp #4
@@ -1384,27 +1969,28 @@ expire_explosions:
     bne @next
 @dead_kind:
     sta spr_frame
-    lda THING_HEALTH,y
-    bne @next
-    ldx #60
+    stx spr_thing
+    jsr thing_is_active
+    beq @next_x
+    ldy #60
     lda spr_frame
     cmp #4
     bne :+
-    ldx #96
-:   txa
-    sta spr_tmp
+    ldy #96
+:   sty spr_tmp
+    ldx spr_thing
     lda rf_t0
     sec
-    sbc THING_DEATH_AT,y
+    sbc THING_DEATH_AT,x
     cmp spr_tmp
     bcc @next
-    lda spr_thing
+    txa
     and #7
     tay
     lda pickup_bits,y
     eor #$FF
     sta spr_tmp
-    lda spr_thing
+    txa
     lsr
     lsr
     lsr
@@ -1412,15 +1998,18 @@ expire_explosions:
     lda THING_ACTIVE,y
     and spr_tmp
     sta THING_ACTIVE,y
-@next:
+@next_x:
     ldx spr_thing
-    inx
-    bne @thing
+@next:
+    dex
+    bpl @thing
 @done:
     rts
 
 ; Prepare all four pages in the OAM set paired with the back compose buffer.
 ; The weapon owns 0..WEAPON_SLOT_CAP-1; world records mirror across pages.
+; Only the Y byte (+0 of each 4-byte OAM slot) needs $FF to hide a sprite;
+; all 4 pages stay identical because emit_world_cell writes all 4 together.
 sprite_frame_begin:
     lda #0
     sta spr_oam_ptr
@@ -1434,6 +2023,9 @@ sprite_frame_begin:
 @hide:
     sta (spr_oam_ptr),y
     iny
+    iny
+    iny
+    iny
     bne @hide
     inc spr_oam_ptr+1
     dex
@@ -1445,13 +2037,19 @@ sprite_frame_begin:
     lda #<(WEAPON_SLOT_CAP * 4)
     sta spr_oam_off
 
-    ; The generated maximum envelope is safe for every dynamic weapon frame.
+    ; Unrolled 4x copy of weapon scanline envelope (160 bytes = 40 iters).
     ldx #0
 @counts:
     lda weapon_scan_count,x
     sta spr_scan_count,x
+    lda weapon_scan_count+40,x
+    sta spr_scan_count+40,x
+    lda weapon_scan_count+80,x
+    sta spr_scan_count+80,x
+    lda weapon_scan_count+120,x
+    sta spr_scan_count+120,x
     inx
-    cpx #160
+    cpx #40
     bne @counts
     rts
 
@@ -1460,6 +2058,11 @@ sprite_frame_begin:
 ; geometry in front of these things.
 draw_subsector_things:       ; X = subsector
     stx spr_current_ss
+    lda ss_thing_count,x
+    beq @monsters_only
+    sta spr_things_left
+    lda ss_thing_first,x
+    sta spr_thing
     lda ss_sector,x
     tax
 .ifdef E1M1
@@ -1468,12 +2071,6 @@ draw_subsector_things:       ; X = subsector
     lda sec_floor,x
 .endif
     sta spr_floor
-    ldx spr_current_ss
-    lda ss_thing_count,x
-    beq @monsters
-    sta spr_things_left
-    lda ss_thing_first,x
-    sta spr_thing
     lda #$FF
     sta spr_monster
 @thing:
@@ -1488,23 +2085,57 @@ draw_subsector_things:       ; X = subsector
     inc spr_thing
     dec spr_things_left
     bne @thing
-@monsters:
-    ldx #0
-@monster:
-    cpx #<MONSTER_COUNT
-    bcs @done
-    stx spr_monster
+    ; Floor already loaded for this subsector; scan active monsters fast
+    ldx #<MONSTER_COUNT
+    beq @done
+    dex
+@m_loaded:
     lda MONSTER_SS,x
     cmp spr_current_ss
-    bne @monster_next
+    beq @m_hit_loaded
+    dex
+    bpl @m_loaded
+@done:
+    rts
+@m_hit_loaded:
+    stx spr_monster
     lda monster_thing_idx,x
     sta spr_thing
     jsr project_world_thing
-@monster_next:
     ldx spr_monster
-    inx
-    bne @monster
-@done:
+    dex
+    bpl @m_loaded
+    rts
+
+@monsters_only:
+    ; Fast scan when subsector has 0 static things (avoids sector/floor lookup on miss)
+    ldx #<MONSTER_COUNT
+    beq @done
+    dex
+@m_scan:
+    lda MONSTER_SS,x
+    cmp spr_current_ss
+    beq @m_hit
+    dex
+    bpl @m_scan
+    rts
+@m_hit:
+    stx spr_monster
+    ldy spr_current_ss
+    lda ss_sector,y
+    tay
+.ifdef E1M1
+    lda SECTOR_FLOOR_RT,y
+.else
+    lda sec_floor,y
+.endif
+    sta spr_floor
+    lda monster_thing_idx,x
+    sta spr_thing
+    jsr project_world_thing
+    ldx spr_monster
+    dex
+    bpl @m_loaded
     rts
 
 project_world_thing:
@@ -2150,7 +2781,13 @@ div_u:
     sta mtmp            ; remainder = dividend high word (low word is 0)
     lda uoz_acc+1
     sta mtmp+1
+.ifdef E1M1
+    lda #$80            ; Option A only uses integer uacc+1; round to +0.5
+    sta mtmp+2
+    ldx #8
+.else
     ldx #16
+.endif
 @dl:
     asl mtmp
     rol mtmp+1
@@ -2162,8 +2799,7 @@ div_u:
     lda mtmp+1
     sbc rzh1+1
     bcs @take
-    clc                 ; remainder < divisor: quotient bit 0
-    bcc @q
+    bcc @q              ; carry already clear: quotient bit 0
 @sub:
     lda mtmp
     sec
@@ -2176,20 +2812,20 @@ div_u:
     sty mtmp
     sec                 ; quotient bit 1
 @q:
+.ifdef E1M1
+    rol mtmp+3
+.else
     rol mtmp+2
     rol mtmp+3
+.endif
     dex
     bne @dl
     rts
 
 ; ---------------------------------------------------------------------------
 ; chunk_u: perspective-u anchor. Snaps uacc exact at the current column,
-; then looks ahead 8 columns (advance interpolant copies, divide again) and
-; sets ustep so the affine run lands EXACTLY on the next anchor — u is
-; continuous piecewise-linear through exact points. The old scheme kept the
-; whole-seg slope and snapped at each resync: a visible phase pop marching
-; across strong-perspective walls. Segs with < 8 columns left get exact
-; per-column anchors instead (persp_cnt stays 0).
+; then looks ahead 8 cols (or 4 cols on 5..8 tails under E1M1) so u is
+; continuous piecewise-linear through exact points.
 ; ---------------------------------------------------------------------------
 chunk_u:
     jsr div_u
@@ -2201,10 +2837,25 @@ chunk_u:
     sec
     sbc cur_col
     cmp #9
-    bcs :+
+    bcs @chunk8
+.ifdef E1M1
+    cmp #5
+    bcs @chunk4
+    lda #4              ; 1..4 col tail: already snapped exact, finish affine
+    sta persp_cnt
+    rts
+@chunk4:
+    lda #0
+    beq @chunk_go
+@chunk8:
+    lda #1
+@chunk_go:
+    sta vtmp            ; 0 = 4-col chunk (>>2), 1 = 8-col chunk (>>3)
+.else
     rts                 ; tail: per-column exact until the seg ends
-:
-    ; save interpolants, advance both copies by 8 columns
+@chunk8:
+.endif
+    ; save interpolants, advance both copies by 4 or 8 columns
     lda rzh1
     pha
     lda rzh1+1
@@ -2214,19 +2865,28 @@ chunk_u:
     lda uoz_acc+1
     pha
     lda rzstep
-    sta ttx             ; ttx/ttz free here: 8*step scratch
+    sta ttx             ; ttx/ttz free here: 4x/8x step scratch
     lda rzstep+1
     sta ttx+1
     lda uoz_step
     sta ttz
     lda uoz_step+1
     sta ttz+1
-    .repeat 3
+    .repeat 2
     asl ttx
     rol ttx+1
     asl ttz
     rol ttz+1
     .endrepeat
+.ifdef E1M1
+    lda vtmp
+    beq @no_shift3
+.endif
+    asl ttx
+    rol ttx+1
+    asl ttz
+    rol ttz+1
+@no_shift3:
     lda rzh1
     clc
     adc ttx
@@ -2250,7 +2910,7 @@ chunk_u:
     sta rzh1+1
     pla
     sta rzh1
-    ; ustep = (u_next - uacc) >> 3, signed
+    ; ustep = (u_next - uacc) >> (2 or 3), signed
     lda mtmp+2
     sec
     sbc uacc
@@ -2258,39 +2918,29 @@ chunk_u:
     lda mtmp+3
     sbc uacc+1
     sta ustep+1
-    .repeat 3
+    .repeat 2
     lda ustep+1
     cmp #$80
     ror ustep+1
     ror ustep
     .endrepeat
+.ifdef E1M1
+    lda vtmp
+    beq @set_cnt4
+.endif
+    lda ustep+1
+    cmp #$80
+    ror ustep+1
+    ror ustep
     lda #8
     sta persp_cnt
     rts
-
-clamp60:                ; signed A -> clamped to [-60, 60]. 60 covers every
-    bpl @pos            ; reachable span: near clip (16u) caps full-height
-    cmp #<-60           ; walls at ~51 rows; only ultra-tall sectors right at
-    bcs @done           ; the clip can still saturate.
-    lda #<-60
+.ifdef E1M1
+@set_cnt4:
+    lda #4
+    sta persp_cnt
     rts
-@pos:
-    cmp #61
-    bcc @done
-    lda #60
-@done:
-    rts
-
-clamp_row:              ; signed A -> clamped to [0, VIEW_ROWS]
-    bmi @zero
-    cmp #VIEW_ROWS+1
-    bcc @done
-    lda #VIEW_ROWS
-@done:
-    rts
-@zero:
-    lda #0
-    rts
+.endif
 
 ; fetch_vertex: Y = record offset of a vertex index -> wx/wy. Full-map segs
 ; keep endpoint high bytes at offsets 10 and 11 to preserve all old fields.
@@ -2343,6 +2993,7 @@ fetch_vertex:
 .endif
     rts
 
+.ifndef E1M1
 ; set slice-LUT base pointers for a texture slot in A; X selects which pair
 ; (0 = mid/upper -> sl_tp/sl_bp, 4 = lower -> sl_tp_l/sl_bp_l).
 ; (The palette ramp bit rides bit 7 of each slice_bank LUT byte.)
@@ -2375,41 +3026,17 @@ set_texptrs:
     adc #>slice_bank
     sta sl_bp+1,x
     rts
+.endif
 
+.ifndef E1M1
 ; ---------------------------------------------------------------------------
 ; vert_angle: A/X = vertex index high/low. Returns
 ; A = view angle of the vertex (BAM hi-byte) with C clear, or C set when the
-; vertex is too close for a reliable atan. Low indices use the 256-entry
-; generation cache; full-map high indices use a tagged eight-entry side cache.
+; vertex is too close for a reliable atan. (Micro-map build only.)
 ; ---------------------------------------------------------------------------
 vert_angle:
     sta vmask
     stx vtmp
-.ifdef FULL_E1M1
-    ora #0
-    beq @low_lookup
-    ldy #1
-    sty FULL_HIGH_VERTEX_SEEN
-    lda vtmp
-    eor vmask
-    and #7
-    tax
-    lda hvstamp,x
-    cmp vang_gen
-    bne @compute_uncached
-    lda hvindex_lo,x
-    cmp vtmp
-    bne @compute_uncached
-    lda hvindex_hi,x
-    cmp vmask
-    bne @compute_uncached
-    lda hvflags,x
-    bmi @near
-    lda hvang,x
-    clc
-    rts
-@low_lookup:
-.endif
     lda vstamp,x
     cmp vang_gen
     bne @compute
@@ -2424,11 +3051,118 @@ vert_angle:
 @compute:
     lda vang_gen
     sta vstamp,x
-@compute_uncached:
     ; rt_dx/rt_dy = vertex - camera (map_verts is 4-byte records)
     lda vmask
     sta tptr+1
     lda vtmp
+    asl
+    rol tptr+1
+    asl
+    rol tptr+1
+    clc
+    adc #<map_verts
+    sta tptr
+    lda tptr+1
+    adc #>map_verts
+    sta tptr+1
+    ldy #0
+    lda (tptr),y
+    sec
+    sbc px
+    sta rt_dx
+    iny
+    lda (tptr),y
+    sbc px+1
+    sta rt_dx+1
+    iny
+    lda (tptr),y
+    sec
+    sbc py
+    sta rt_dy
+    iny
+    lda (tptr),y
+    sbc py+1
+    sta rt_dy+1
+    jsr atan2_hi
+    bcs @toonear
+    ldx vtmp
+    sta vang,x
+    lda #0
+    sta vflags,x
+    lda vang,x
+    clc
+    rts
+@toonear:
+    ldx vtmp
+    lda #$80
+    sta vflags,x
+    sec
+    rts
+
+; seg_deltas: camera-relative deltas of both endpoints -> dx1/dy1 (v1),
+; rt_dx/rt_dy (v2)
+seg_deltas:
+    ldy #0
+    jsr fetch_vertex
+    jsr sub_cam
+    lda rt_dx
+    sta dx1
+    lda rt_dx+1
+    sta dx1+1
+    lda rt_dy
+    sta dy1
+    lda rt_dy+1
+    sta dy1+1
+    ldy #2
+    jsr fetch_vertex
+    jmp sub_cam
+.else
+; ---------------------------------------------------------------------------
+; xform_vert: 128-entry WRAM direct-mapped cache for camera-space (tz, tx)
+; plus frustum classification flags (XC_FLAGS). Replaces vert_angle/atan2_hi
+; and seg_deltas in E1M1 builds.
+; Input: Y = 0 (v1) or 2 (v2) offset into (wall_ptr).
+; Output: X = cache slot (0..127).
+; ---------------------------------------------------------------------------
+xform_vert:
+    lda (wall_ptr),y        ; v_lo
+    tax
+    and #$7F
+    sta vtmp                ; slot = v_lo & 127
+    txa
+    and #$80
+    sta vmask               ; top bit of v_lo
+.ifdef FULL_E1M1
+    cpy #0
+    bne :+
+    ldy #10
+    bne @xv_hi
+:   ldy #11
+@xv_hi:
+    lda (wall_ptr),y        ; v_hi (0..2)
+    beq @xv_tag
+    ldy #1
+    sty FULL_HIGH_VERTEX_SEEN
+    ora vmask
+    sta vmask               ; unique 1-byte tag = (v_lo & $80) | v_hi
+@xv_tag:
+.endif
+    ldx vtmp
+    lda XC_STAMP,x
+    cmp vang_gen
+    bne @xc_miss
+    lda XC_TAG,x
+    cmp vmask
+    bne @xc_miss
+    rts                     ; CACHE HIT! (~24 cycles)
+@xc_miss:
+    ; Reconstruct v_hi = vmask & $7F, v_lo = (vmask & $80) | vtmp
+    lda vmask
+    and #$7F
+    sta tptr+1
+    lda vmask
+    and #$80
+    ora vtmp
     asl
     rol tptr+1
     asl
@@ -2465,85 +3199,104 @@ vert_angle:
     lda #MAP_COMMON_BANK
     sta MMC5_PRG_A000
 .endif
-    jsr atan2_hi
-    bcs @toonear
-.ifdef FULL_E1M1
-    ldx vmask
-    bne @uncached_ok
-.endif
-    ldx vtmp
-    sta vang,x
-    lda #0
-    sta vflags,x
-    lda vang,x
-    clc
-    rts
-.ifdef FULL_E1M1
-@uncached_ok:
-    pha
-    lda vtmp
-    eor vmask
-    and #7
-    tax
-    lda vtmp
-    sta hvindex_lo,x
-    lda vmask
-    sta hvindex_hi,x
-    lda #0
-    sta hvflags,x
-    pla
-    sta hvang,x
-    lda vang_gen         ; publish the cache entry last
-    sta hvstamp,x
-    lda hvang,x
-    clc
-    rts
-.endif
-@toonear:
-.ifdef FULL_E1M1
-    ldx vmask
-    bne @uncached_near
-.endif
-    ldx vtmp
-    lda #$80
-    sta vflags,x
+    jsr rot_cam             ; -> ttz, ttx (cardinal fast-path + fused MMC5 rot)
+    ; Classify XC_FLAGS: bit 6 = in_front (tz >= WALL_NEAR),
+    ; bit 5 = off_left, bit 4 = off_right (when tz >= 256),
+    ; bit 3 = near256 (tz < 256, needs exact backface / possible near clip).
+    lda #$08
+    sta mtmp
+    lda ttz
     sec
-    rts
-.ifdef FULL_E1M1
-@uncached_near:
-    lda vtmp
-    eor vmask
-    and #7
-    tax
-    lda vtmp
-    sta hvindex_lo,x
+    sbc #<WALL_NEAR
+    lda ttz+1
+    sbc #>WALL_NEAR
+    bmi @flags_done         ; tz < 64: flags = $08 (near256, not in_front)
+    lda #$48
+    sta mtmp                ; tz in 64..255: in_front | near256
+    lda ttz+1               ; tz_hi in 0..127 here; >= 1 means tz >= 256
+    beq @flags_done
+    lda #$40
+    sta mtmp                ; tz >= 256: in_front, NOT near256
+    lda ttx+1
+    bmi @chk_left
+    ; ttx+1 >= 0, ttz+1 in 1..127: off_right if ttx+1 > ttz+1 + 1
+    lda ttz+1
+    clc
+    adc #1
+    cmp ttx+1
+    bcs @flags_done
+    lda #$50                ; in_front | off_right
+    sta mtmp
+    bne @flags_done
+@chk_left:
+    ; ttx+1 < 0, ttz+1 in 1..127: off_left if ttx+1 + ttz+1 + 1 < 0 (no overflow)
+    sec
+    lda ttx+1
+    adc ttz+1
+    bpl @flags_done
+    lda #$60                ; in_front | off_left
+    sta mtmp
+@flags_done:
+    ldx vtmp
+    lda ttz
+    sta XC_TZ_LO,x
+    lda ttz+1
+    sta XC_TZ_HI,x
+    lda ttx
+    sta XC_TX_LO,x
+    lda ttx+1
+    sta XC_TX_HI,x
+    lda mtmp
+    sta XC_FLAGS,x
     lda vmask
-    sta hvindex_hi,x
-    lda #$80
-    sta hvflags,x
+    sta XC_TAG,x
     lda vang_gen
-    sta hvstamp,x
-    sec
+    sta XC_STAMP,x
+    rts
+
+; ---------------------------------------------------------------------------
+; proj_vert: lazily compute & cache (rzh, cx, frac) for an in-front vertex
+; in slot X (0..127). Preserves X; clobbers A, Y, ttz, mul_*, vtmp, vmask.
+; ---------------------------------------------------------------------------
+proj_vert:
+    lda XC_FLAGS,x
+    bmi @pv_hit
+    stx vmask
+    lda XC_TZ_LO,x
+    sta ttz
+    lda XC_TZ_HI,x
+    sta ttz+1
+    jsr rzh_lookup          ; A=rzh_lo, X=rzh_hi (clobbers vtmp, not vmask)
+    ldy vmask
+    sta XC_RZH_LO,y
+    sta mul_b
+    txa
+    sta XC_RZH_HI,y
+    sta mul_b+1
+    lda XC_TX_LO,y
+    sta mul_a
+    lda XC_TX_HI,y
+    sta mul_a+1
+    jsr mul16s16u
+    ldx vmask
+    lda mul_r+2
+    and #7
+    sta XC_FRAC,x
+    jsr shift3_cx           ; A=lo, X=hi
+    ldy vmask
+    clc
+    adc #16
+    sta XC_CX_LO,y
+    txa
+    adc #0
+    sta XC_CX_HI,y
+    lda XC_FLAGS,y
+    ora #$80
+    sta XC_FLAGS,y
+    ldx vmask
+@pv_hit:
     rts
 .endif
-
-; seg_deltas: camera-relative deltas of both endpoints -> dx1/dy1 (v1),
-; rt_dx/rt_dy (v2)
-seg_deltas:
-    ldy #0
-    jsr fetch_vertex
-    jsr sub_cam
-    lda rt_dx
-    sta dx1
-    lda rt_dx+1
-    sta dx1+1
-    lda rt_dy
-    sta dy1
-    lda rt_dy+1
-    sta dy1+1
-    ldy #2
-    jsr fetch_vertex
-    jmp sub_cam
 
 ; ---------------------------------------------------------------------------
 ; do_seg: rasterize one seg from (wall_ptr). Record layout (10 bytes):
@@ -2554,37 +3307,333 @@ seg_deltas:
 ; survive (or whose angles are unreliable) touch the multiplier.
 ; ---------------------------------------------------------------------------
 do_seg:
-.ifdef FULL_E1M1
-    ldy #10
-    lda (wall_ptr),y
-    sta vmask
+.ifdef E1M1
+    ; Unified camera-space vertex transform + lazy projection pipeline:
+    ; replaces vert_angle/atan2_hi, seg_deltas, and duplicate per-seg projection.
     ldy #0
+    jsr xform_vert
+    stx seg_a1              ; v1 cache slot (0..127)
+    ldy #2
     lda (wall_ptr),y
+    and #$7F
+    cmp seg_a1
+    bne :+
+    jmp do_seg_same_slot    ; rare (1/816 segs): v1 and v2 share a cache slot
+:   jsr xform_vert
+    stx seg_a2              ; v2 cache slot (0..127)
+    ldy seg_a1
+    lda XC_FLAGS,y
+    ora XC_FLAGS,x
+    sta mtmp                ; combined flags (bit 6: any in_front, bit 3: any near256)
+    and #$40
+    bne :+
+    rts                     ; BOTH behind WALL_NEAR -> reject
+:   lda XC_FLAGS,y
+    and XC_FLAGS,x
+    and #$30
+    beq :+
+    rts                     ; BOTH off_left OR BOTH off_right -> reject
+:   lda mtmp
+    and #$08
+    beq @unclipped_fast
+    jmp @near256_path
+@unclipped_fast:
+    ; Fast path (>95% of surviving segs): both tz >= 256 (outside recipf clamp,
+    ; no near clip needed). Lazily project via 128-entry WRAM cache.
+    jsr proj_vert           ; X = seg_a2 (v2)
+    ldx seg_a1
+    jsr proj_vert           ; X = seg_a1 (v1)
+    lda XC_CX_LO,x
+    sta cx1
+    lda XC_CX_HI,x
+    sta cx1+1
+    lda XC_FRAC,x
+    sta frac1
+    ldy seg_a2
+    lda XC_CX_LO,y
+    sta cx2
+    lda XC_CX_HI,y
+    sta cx2+1
+    lda XC_FRAC,y
+    sta frac2
+    lda #0
+    sta vtmp                ; 0 = unclipped (load_seg_rest + uacc/rzh deferred)
+    jmp do_seg_check_proj
+
+@near256_path:
+    ; Rare path (either tz < 256): exact camera-space backface test
+    ; tx1*tz2 - tx2*tz1 < 0 before any clipping or load_seg_rest.
+    ldy seg_a1
+    lda XC_TX_LO,y
+    sta tx1
+    sta mul_a
+    lda XC_TX_HI,y
+    sta tx1+1
+    sta mul_a+1
+    lda XC_TZ_LO,y
+    sta tz1
+    lda XC_TZ_HI,y
+    sta tz1+1
+    ldx seg_a2
+    lda XC_TZ_LO,x
+    sta tz2
+    sta mul_b
+    lda XC_TZ_HI,x
+    sta tz2+1
+    sta mul_b+1
+    lda XC_TX_LO,x
+    sta tx2
+    lda XC_TX_HI,x
+    sta tx2+1
+    jsr mul16s
+    lda mul_r
+    sta rt_acc
+    lda mul_r+1
+    sta rt_acc+1
+    lda mul_r+2
+    pha
+    lda mul_r+3
+    pha
+    lda tx2
+    sta mul_a
+    lda tx2+1
+    sta mul_a+1
+    lda tz1
+    sta mul_b
+    lda tz1+1
+    sta mul_b+1
+    jsr mul16s
+    lda rt_acc
+    sec
+    sbc mul_r
+    lda rt_acc+1
+    sbc mul_r+1
+    pla                     ; P1 byte 3 (PLA preserves carry)
     tax
-    lda vmask
+    pla                     ; P1 byte 2
+    sbc mul_r+2
+    txa
+    sbc mul_r+3
+    bmi @near256_front
+    rts                     ; back-facing -> reject!
+@near256_front:
+    ; Check if both endpoints are actually in front of WALL_NEAR (64..255)
+    ldy seg_a1
+    ldx seg_a2
+    lda XC_FLAGS,y
+    and XC_FLAGS,x
+    and #$40
+    beq :+
+    jmp @unclipped_fast     ; both >= WALL_NEAR -> use cached projection!
+:   ; Exactly one endpoint is behind WALL_NEAR: load seg metadata & clip
+.ifdef FULL_E1M1
+    jsr load_seg_rest
+.endif
+    ldy #4
+    lda (wall_ptr),y
+    sta ulen
+    iny
+    lda (wall_ptr),y
+    and #$3F
+    sta seg_texoff
+    lda #0
+    sta uacc
+    sta uend
+    lda seg_texoff
+    sta uacc+1
+    clc
+    adc ulen
+    sta uend+1
+    ldy seg_a1
+    lda XC_FLAGS,y
+    and #$40
+    bne :+
+    jmp do_seg_e1_clip1
+:   ; v2 behind WALL_NEAR: clip v2, reuse cached projection for v1!
+    lda #<WALL_NEAR
+    sec
+    sbc tz2
+    sta mul_a
+    lda #>WALL_NEAR
+    sbc tz2+1
+    sta mul_a+1
+    lda tz1
+    sec
+    sbc tz2
+    sta rt_acc
+    lda tz1+1
+    sbc tz2+1
+    sta rt_acc+1
+    jsr clip_frac
+    sta tclip
+    lda tx1
+    sec
+    sbc tx2
+    sta mul_a
+    lda tx1+1
+    sbc tx2+1
+    sta mul_a+1
+    lda tclip
+    sta mul_b
+    lda #0
+    sta mul_b+1
+    jsr mul16s8u
+    lda tx2
+    clc
+    adc mul_r+1
+    sta tx2
+    lda tx2+1
+    adc mul_r+2
+    sta tx2+1
+    lda ulen
+    sta mul_a
+    lda #0
+    sta mul_a+1
+    jsr mul16u
+    lda uend
+    sec
+    sbc mul_r
+    sta uend
+    lda uend+1
+    sbc mul_r+1
+    sta uend+1
+    ; Project v1 from cache, clipped v2 with rzh2 = $7FFF (recipf[WALL_NEAR>>4])
+    ldx seg_a1
+    jsr proj_vert
+    lda XC_RZH_LO,x
+    sta rzh1
+    lda XC_RZH_HI,x
+    sta rzh1+1
+    lda XC_CX_LO,x
+    sta cx1
+    lda XC_CX_HI,x
+    sta cx1+1
+    lda XC_FRAC,x
+    sta frac1
+    lda #$FF
+    sta rzh2
+    sta mul_b
+    lda #$7F
+    sta rzh2+1
+    sta mul_b+1
+    lda tx2
+    sta mul_a
+    lda tx2+1
+    sta mul_a+1
+    jsr mul16s16u
+    lda mul_r+2
+    and #7
+    sta frac2
+    jsr shift3_cx
+    clc
+    adc #16
+    sta cx2
+    txa
+    adc #0
+    sta cx2+1
+    lda #1
+    sta vtmp                ; 1 = already clipped & loaded
+    jmp do_seg_check_proj
+
+do_seg_e1_clip1:
+    ; v1 behind WALL_NEAR: clip v1, reuse cached projection for v2!
+    lda #<WALL_NEAR
+    sec
+    sbc tz1
+    sta mul_a
+    lda #>WALL_NEAR
+    sbc tz1+1
+    sta mul_a+1
+    lda tz2
+    sec
+    sbc tz1
+    sta rt_acc
+    lda tz2+1
+    sbc tz1+1
+    sta rt_acc+1
+    jsr clip_frac
+    sta tclip
+    lda tx2
+    sec
+    sbc tx1
+    sta mul_a
+    lda tx2+1
+    sbc tx1+1
+    sta mul_a+1
+    lda tclip
+    sta mul_b
+    lda #0
+    sta mul_b+1
+    jsr mul16s8u
+    lda tx1
+    clc
+    adc mul_r+1
+    sta tx1
+    lda tx1+1
+    adc mul_r+2
+    sta tx1+1
+    lda ulen
+    sta mul_a
+    lda #0
+    sta mul_a+1
+    jsr mul16u
+    lda uacc
+    clc
+    adc mul_r
+    sta uacc
+    lda uacc+1
+    adc mul_r+1
+    sta uacc+1
+    ; Project v2 from cache, clipped v1 with rzh1 = $7FFF
+    ldx seg_a2
+    jsr proj_vert
+    lda XC_RZH_LO,x
+    sta rzh2
+    lda XC_RZH_HI,x
+    sta rzh2+1
+    lda XC_CX_LO,x
+    sta cx2
+    lda XC_CX_HI,x
+    sta cx2+1
+    lda XC_FRAC,x
+    sta frac2
+    lda #$FF
+    sta rzh1
+    sta mul_b
+    lda #$7F
+    sta rzh1+1
+    sta mul_b+1
+    lda tx1
+    sta mul_a
+    lda tx1+1
+    sta mul_a+1
+    jsr mul16s16u
+    lda mul_r+2
+    and #7
+    sta frac1
+    jsr shift3_cx
+    clc
+    adc #16
+    sta cx1
+    txa
+    adc #0
+    sta cx1+1
+    lda #1
+    sta vtmp                ; 1 = already clipped & loaded
+    jmp do_seg_check_proj
+
 .else
     ldy #0
     lda (wall_ptr),y
     tax
     lda #0
-.endif
     jsr vert_angle
     bcs @gf
     sta seg_a1
-.ifdef FULL_E1M1
-    ldy #11
-    lda (wall_ptr),y
-    sta vmask
-    ldy #2
-    lda (wall_ptr),y
-    tax
-    lda vmask
-.else
     ldy #2
     lda (wall_ptr),y
     tax
     lda #0
-.endif
     jsr vert_angle
     bcs @gf
     sta seg_a2
@@ -2592,11 +3641,6 @@ do_seg:
     sec
     sbc seg_a2
     sta pf_span         ; angular span (mod 256); true front-facing < 128
-    ; +-4 units of atan slack: 133..251 is certain backface; 124..132 is the
-    ; wall-hugging wrap zone (true span ~180deg) where the clip tests below
-    ; are invalid -> exact path. Small spans run the frustum/occlusion tests
-    ; (winding settled by the exact backface test later); tiny negative
-    ; spans normalize order first.
     cmp #124
     bcc @pf_ord
     cmp #133
@@ -2607,7 +3651,6 @@ do_seg:
 @gf:
     jmp @gate_full      ; angles unreliable -> exact path
 @pf_swap:
-    ; measured span slightly negative (sliver): swap endpoints so a1 is left
     lda #0
     sec
     sbc pf_span
@@ -2617,7 +3660,6 @@ do_seg:
     sta seg_a1
     stx seg_a2
 @pf_ord:
-    ; left endpoint: idx1 = (a1 - pang) + PF_CLIP, on-screen in [0, 2*CLIP]
     lda seg_a1
     sec
     sbc pang+1
@@ -2625,8 +3667,6 @@ do_seg:
     adc #PF_CLIP
     cmp #2*PF_CLIP+1
     bcc @pf_a1ok
-    ; outside: reject unless the seg wraps back in.
-    ; tspan = idx1 - 2*CLIP; off-screen if tspan - 4 >= span (4 = atan slack)
     sec
     sbc #2*PF_CLIP
     sec
@@ -2639,7 +3679,6 @@ do_seg:
     lda #2*PF_CLIP      ; clamp to the left frustum edge
 @pf_a1ok:
     sta pf_c
-    ; right endpoint: idx2 = (a2 - pang) + PF_CLIP
     lda seg_a2
     sec
     sbc pang+1
@@ -2647,7 +3686,6 @@ do_seg:
     adc #PF_CLIP
     cmp #2*PF_CLIP+1
     bcc @pf_a2ok
-    ; tspan = -idx2 (mod 256); off-screen if tspan - 4 >= span
     eor #$FF
     sec
     sbc #3              ; (255 - idx2) - 3 = (256 - idx2) - 4
@@ -2672,19 +3710,12 @@ do_seg:
     sbc #2
     bcs :+
     lda #0
-:   tay
-@pf_occ:
-    lda ceil_clip,y
-    cmp floor_clip,y
+:   tax
+    ldy pf_r
+    jsr range_open
     bcc @pf_open        ; open column -> seg may be visible
-    cpy pf_r
-    iny
-    bcc @pf_occ
     rts                 ; every reachable column already solid -> skip seg
 @pf_open:
-    ; angle gate passed. Span 5..123 (with +-4 slack) is certainly
-    ; front-facing: skip the exact backface multiplies. Slivers and
-    ; ambiguous spans still get the exact winding test.
     lda pf_span
     cmp #5
     bcc @gate_full
@@ -2694,15 +3725,28 @@ do_seg:
     jmp @facing
 @gate_full:
     jsr seg_deltas      ; rt_dx/rt_dy = v2 deltas from here on
-    ; --- exact backface: camera must be on the seg's right (front) side.
-    ; cross = segdy*dx1 - segdx*dy1; reject when >= 0. Two multiplies on raw
-    ; deltas — kills back-facing segs before any transform work.
     lda rt_dy
     sec
     sbc dy1
-    sta mul_a           ; segdy
+    sta mtmp            ; segdy
     lda rt_dy+1
     sbc dy1+1
+    sta mtmp+1
+    lda rt_dx
+    sec
+    sbc dx1
+    sta mtmp+2          ; segdx
+    lda rt_dx+1
+    sbc dx1+1
+    sta mtmp+3
+    ora mtmp+2
+    beq @gf_vert
+    lda mtmp
+    ora mtmp+1
+    beq @gf_horiz
+    lda mtmp
+    sta mul_a
+    lda mtmp+1
     sta mul_a+1
     lda dx1
     sta mul_b
@@ -2717,12 +3761,9 @@ do_seg:
     pha
     lda mul_r+3
     pha
-    lda rt_dx
-    sec
-    sbc dx1
-    sta mul_a           ; segdx
-    lda rt_dx+1
-    sbc dx1+1
+    lda mtmp+2
+    sta mul_a
+    lda mtmp+3
     sta mul_a+1
     lda dy1
     sta mul_b
@@ -2734,13 +3775,33 @@ do_seg:
     sbc mul_r
     lda rt_acc+1
     sbc mul_r+1
-    pla                 ; P1 byte 3 (PLA preserves carry)
+    pla
     tax
-    pla                 ; P1 byte 2
+    pla
     sbc mul_r+2
     txa
     sbc mul_r+3
     bmi @facing
+    rts
+@gf_vert:
+    lda mtmp
+    ora mtmp+1
+    beq @gf_rej
+    lda dx1
+    ora dx1+1
+    beq @gf_rej
+    lda mtmp+1
+    eor dx1+1
+    bmi @facing
+@gf_rej:
+    rts
+@gf_horiz:
+    lda dy1
+    ora dy1+1
+    beq @gf_rej
+    lda mtmp+3
+    eor dy1+1
+    bpl @facing
     rts
 @facing:
     lda rt_dx
@@ -2751,7 +3812,6 @@ do_seg:
     sta dy2
     lda rt_dy+1
     sta dy2+1
-    ; z-first: both depths before the lateral transform
     jsr zdot
     lda ttz
     sta tz2
@@ -2770,7 +3830,6 @@ do_seg:
     sta tz1
     lda ttz+1
     sta tz1+1
-    ; both endpoints behind the near plane -> out
     lda tz1
     sec
     sbc #<WALL_NEAR
@@ -2808,19 +3867,15 @@ do_seg:
     sta ulen
     iny
     lda (wall_ptr),y
-    sta seg_texoff      ; u0, staged (uacc set below)
-
-    ; u endpoints (8.8): uacc = u0<<8, uend = (u0 + ulen)<<8
+    sta seg_texoff
     lda #0
     sta uacc
     sta uend
-    lda seg_texoff      ; u0
+    lda seg_texoff
     sta uacc+1
     clc
     adc ulen
     sta uend+1
-
-    ; --- near clip (same structure as M4) ---
     lda tz1
     sec
     sbc #<WALL_NEAR
@@ -2888,8 +3943,8 @@ do_seg:
     sta mul_a
     lda #0
     sta mul_a+1
-    jsr mul16u          ; mul_b still = t
-    lda uacc            ; uacc = u0<<8 + ulen*t
+    jsr mul16u
+    lda uacc
     clc
     adc mul_r
     sta uacc
@@ -2949,7 +4004,6 @@ do_seg:
     lda uend+1
     sbc mul_r+1
     sta uend+1
-
 @project:
     lda tz1
     sta ttz
@@ -2975,7 +4029,7 @@ do_seg:
     sta mul_b+1
     jsr mul16s16u
     lda mul_r+2
-    and #7              ; 1/8-column fraction (the bits shift3_cx drops)
+    and #7
     sta frac1
     jsr shift3_cx
     clc
@@ -3003,6 +4057,8 @@ do_seg:
     txa
     adc #0
     sta cx2+1
+.endif
+do_seg_check_proj:
     ; reject: cx2 < cx1 (serves as the backface cull), off-screen.
     ; cx2 == cx1 with fractional width claims its single column — thin
     ; pillars and edge-on walls used to blink out of existence.
@@ -3043,9 +4099,7 @@ do_seg:
 
 @spans:
     inc segs_drawn
-    ; Exact projected occlusion before interpolation setup.  The angle gate
-    ; rejects most hidden segs cheaply; this catches the remainder without
-    ; paying for reciprocal/u/perspective steps that can never emit a column.
+    ; Exact projected occlusion before interpolation setup.
     lda cx1+1
     bpl @occ_left_visible
     lda #0
@@ -3063,16 +4117,48 @@ do_seg:
 @occ_right_edge:
     lda #32
 :   sta col_r
-    ldy col_l
-@exact_occ:
-    lda ceil_clip,y
-    cmp floor_clip,y
+    ldx col_l
+    ldy col_r
+    dey
+    jsr range_open
     bcc @exact_open
-    iny
-    cpy col_r
-    bcc @exact_occ
     rts
 @exact_open:
+.ifdef E1M1
+    ; Unclipped fast path deferred load_seg_rest, rzh1/2, and uacc/uend until
+    ; the seg actually passed exact screen-column occlusion!
+    lda vtmp
+    bne @e1_loaded
+.ifdef FULL_E1M1
+    jsr load_seg_rest
+.endif
+    ldx seg_a1
+    lda XC_RZH_LO,x
+    sta rzh1
+    lda XC_RZH_HI,x
+    sta rzh1+1
+    ldx seg_a2
+    lda XC_RZH_LO,x
+    sta rzh2
+    lda XC_RZH_HI,x
+    sta rzh2+1
+    ldy #4
+    lda (wall_ptr),y
+    sta ulen
+    iny
+    lda (wall_ptr),y
+    and #$3F
+    sta seg_texoff
+    lda #0
+    sta uacc
+    sta uend
+    lda seg_texoff
+    sta uacc+1
+    clc
+    adc ulen
+    sta uend+1
+@e1_loaded:
+.endif
     ldy #1
     lda (wall_ptr),y
     sta seg_vphase
@@ -3085,7 +4171,7 @@ do_seg:
     bne :++
 :   lda rt_acc
 :   sta n0c
-    ; rzstep = (rzh2 - rzh1) / n0c (sign-magnitude; recip_col is unsigned)
+    ; rzstep = (rzh2 - rzh1) / n0c (skip mul16u when rzh2 == rzh1!)
     lda rzh2
     sec
     sbc rzh1
@@ -3094,6 +4180,13 @@ do_seg:
     sbc rzh1+1
     sta mul_a+1
     sta tclip
+    ora mul_a
+    bne @rzstep_nz
+    sta rzstep
+    sta rzstep+1
+    beq @rzstep_done
+@rzstep_nz:
+    lda tclip
     bpl :+
     lda #0
     sec
@@ -3117,11 +4210,78 @@ do_seg:
     lda #0
     sbc mul_r+3
     sta rzstep+1
-    jmp @ustep
+    jmp @rzstep_done
 :   lda mul_r+2
     sta rzstep
     lda mul_r+3
     sta rzstep+1
+@rzstep_done:
+.ifdef E1M1
+    ; Load front & back sector heights BEFORE ustep/uoz so open portals
+    ; (two-sided with no upper or lower wall) skip all texture/u/light/edge math!
+    ldy #8
+    lda (wall_ptr),y
+    tax
+    lda SECTOR_CEIL_RT,x
+    sec
+    sbc eye_h
+    bvc :+
+    lda #$78
+    bpl :+
+:   sta seg_hc
+    lda eye_h
+    sec
+    sbc SECTOR_FLOOR_RT,x
+    bvc :+
+    lda #$78
+:   sta seg_hf
+    lda sec_light,x
+    sta seg_light
+    tay
+    lda light_row_off,y
+    sta fl_thr
+    ldy #9
+    lda (wall_ptr),y
+    sta seg_back
+    ldx #0
+    cmp #$FF
+    beq @e1_solid_sec
+    tay
+    lda SECTOR_CEIL_RT,y
+    sec
+    sbc eye_h
+    bvc @e1_bhc_ok
+    lda #$78
+@e1_bhc_ok:
+    sta seg_bhc
+    lda eye_h
+    sec
+    sbc SECTOR_FLOOR_RT,y
+    bvc @e1_bhf_ok
+    lda #$78
+@e1_bhf_ok:
+    sta seg_bhf
+    ldx #1
+@e1_solid_sec:
+    stx two_sided
+    beq @e1_needs_wall
+    ; Open portal test: back_ceil >= front_ceil (seg_bhc >= seg_hc) AND
+    ; back_floor <= front_floor (seg_bhf >= seg_hf) -> zero walls drawn!
+    lda seg_bhc
+    sec
+    sbc seg_hc
+    bvc :+
+    eor #$80
+:   bmi @e1_needs_wall
+    lda seg_bhf
+    sec
+    sbc seg_hf
+    bvc :+
+    eor #$80
+:   bmi @e1_needs_wall
+    jmp open_portal_seg
+@e1_needs_wall:
+.endif
 @ustep:
     lda uend
     sec
@@ -3148,7 +4308,11 @@ do_seg:
     lda #0
     sta persp_on
     sta persp_cnt
-    lda n0c
+    lda rzstep
+    ora rzstep+1
+    bne :+
+    jmp @npu            ; head-on wall (rzstep == 0): affine u is exact
+:   lda n0c
     cmp #9
     bcs :+
     jmp @npu            ; narrow span: affine drift is invisible
@@ -3282,8 +4446,28 @@ do_seg:
 @nclu:
 @clip_done:
     ; Only surviving projected segments need texture pointers, sector heights,
-    ; and lighting.  Keeping this after exact occlusion avoids setup for the
-    ; many segs rejected by clipping or already-solid columns.
+    ; directional fake-contrast bias, and lighting.
+.ifdef E1M1
+    ; Read precomputed Doom fake-contrast direction bias from bits 4..5 of tex_low
+    ; (0 = N/S bright, 1 = diag, 2 = E/W dark) and texture styles.
+    ldy #6
+    lda (wall_ptr),y    ; tex (mid/upper)
+    and #$0F
+    tax
+    lda tex_style,x
+    sta seg_style
+    ldy #7
+    lda (wall_ptr),y    ; (dir_bias << 4) | tex_low
+    tax
+    lda shr4_tbl,x
+    sta seg_dir_bias
+    txa
+    and #$0F
+    tax
+    lda tex_style,x
+    sta seg_style_l
+    ; (sectors already loaded above for E1M1 open-portal detection!)
+.else
     ldy #6
     lda (wall_ptr),y    ; tex (mid/upper)
     ldx #0
@@ -3295,21 +4479,13 @@ do_seg:
     ldy #8
     lda (wall_ptr),y    ; front sector: heights relative to eye (signed)
     tax
-.ifdef E1M1
-    lda SECTOR_CEIL_RT,x
-.else
     lda sec_ceil,x
-.endif
     sec
     sbc eye_h
     sta seg_hc
     lda eye_h
     sec
-.ifdef E1M1
-    sbc SECTOR_FLOOR_RT,x
-.else
     sbc sec_floor,x
-.endif
     sta seg_hf
     lda sec_light,x
     sta seg_light
@@ -3323,24 +4499,17 @@ do_seg:
     cmp #$FF
     beq :+
     tay
-.ifdef E1M1
-    lda SECTOR_CEIL_RT,y
-.else
     lda sec_ceil,y
-.endif
     sec
     sbc eye_h
     sta seg_bhc
     lda eye_h
     sec
-.ifdef E1M1
-    sbc SECTOR_FLOOR_RT,y
-.else
     sbc sec_floor,y
-.endif
     sta seg_bhf
     ldx #1
 :   stx two_sided
+.endif
 
     ; --- height interpolators (from the already-advanced rzh1) ---
     lda seg_hc
@@ -3362,6 +4531,18 @@ do_seg:
     lda two_sided
     beq @cols
     lda seg_bhc
+    cmp seg_hc
+    bne @calc_bhc
+    lda ytop_acc
+    sta btop_acc
+    lda ytop_acc+1
+    sta btop_acc+1
+    lda ytop_step
+    sta btop_step
+    lda ytop_step+1
+    sta btop_step+1
+    jmp @do_bhf
+@calc_bhc:
     jsr mul_h_rzh
     sta btop_acc
     stx btop_acc+1
@@ -3369,7 +4550,20 @@ do_seg:
     jsr mul_h_step
     sta btop_step
     stx btop_step+1
+@do_bhf:
     lda seg_bhf
+    cmp seg_hf
+    bne @calc_bhf
+    lda ybot_acc
+    sta bbot_acc
+    lda ybot_acc+1
+    sta bbot_acc+1
+    lda ybot_step
+    sta bbot_step
+    lda ybot_step+1
+    sta bbot_step+1
+    jmp @cols
+@calc_bhf:
     jsr mul_h_rzh
     sta bbot_acc
     stx bbot_acc+1
@@ -3379,6 +4573,121 @@ do_seg:
     stx bbot_step+1
 
 @cols:
+.ifdef E1M1
+    ; Head-on wall fast path (rzstep == 0): depth, light, heights, and slopes
+    ; are constant across all columns of this seg!
+    lda rzstep
+    ora rzstep+1
+    beq :+
+    jmp @cols_sloped
+:   lda #6                  ; flat slope (0 px/col in 7-slope codebook)
+    sta seg_sl_top
+    sta seg_sl_bot
+    ; Precompute constant 8-level Bayer light ONCE
+    lda rzh1
+    asl
+    lda rzh1+1
+    rol
+    tay
+    lda light8_tbl,y
+    clc
+    adc seg_light
+    adc seg_dir_bias
+    sec
+    sbc #1
+    bpl :+
+    lda #0
+:   cmp #8
+    bcc :+
+    lda #7
+:   tax
+    lda shade_body_tbl,x
+    sta wall_d
+    lda shade_d64_tbl,x
+    sta wall_d64
+    lda shade_lt_tbl,x
+    sta emit_lt
+    ; Precompute constant boundary pixel remainders, row offsets, and next heights
+    ldx ytop_acc
+    lda shr4_and7_tbl,x
+    sta ek_top
+    ldx ybot_acc
+    lda shr4_and7_tbl,x
+    sta ek_bot
+    lda ytop_acc
+    sta ytop_next
+    asl
+    lda ytop_acc+1
+    sta ytop_next+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vtop
+    lda ybot_acc
+    sta ybot_next
+    asl
+    lda ybot_acc+1
+    sta ybot_next+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vbot
+    lda two_sided
+    beq @cl_flat_init
+    lda btop_acc
+    asl
+    lda btop_acc+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vbtop
+    lda bbot_acc
+    asl
+    lda bbot_acc+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vbbot
+@cl_flat_init:
+    lda col_l
+    sta cur_col
+@cl_flat:
+    lda cur_col
+    cmp col_r
+    bcc :+
+    rts
+:   ldy cur_col
+    lda ceil_clip,y
+    cmp floor_clip,y
+    bcs @cl_flat_adv
+    jsr emit_column_m5
+@cl_flat_adv:
+    lda uacc
+    clc
+    adc ustep
+    sta uacc
+    lda uacc+1
+    adc ustep+1
+    sta uacc+1
+    inc cur_col
+    bne @cl_flat
+    rts
+
+@cols_sloped:
+    ; Precompute perspective shear slope indices (0,2,4,6,8,10,12 -> -4..+4 px/col)
+    ; ONCE per seg from ytop_step (negated above horizon) and ybot_step (below).
+    lda ytop_step
+    ldx ytop_step+1
+    jsr step_to_slope2
+    eor #$FF
+    clc
+    adc #13             ; 12 - k -> negate slope above horizon
+    sta seg_sl_top
+    lda ybot_step
+    ldx ybot_step+1
+    jsr step_to_slope2
+    sta seg_sl_bot
+.endif
     lda col_l
     sta cur_col
 @cl:
@@ -3400,7 +4709,35 @@ do_seg:
     lda persp_cnt
     bne :+
     jsr chunk_u
-:   ; light (palette bit 6): dark when 2*sector + light2 >= 6; the
+:   ; light calculation
+.ifdef E1M1
+    ; Option A: smooth 8-level Bayer 4x4 shading combining distance fog (0..5),
+    ; sector darkness (0..3), and Doom fake-contrast wall orientation (-1..+1).
+    lda rzh1
+    asl
+    lda rzh1+1
+    rol
+    tay
+    lda light8_tbl,y
+    clc
+    adc seg_light
+    adc seg_dir_bias
+    sec
+    sbc #1
+    bpl :+
+    lda #0
+:   cmp #8
+    bcc :+
+    lda #7
+:   tax
+    lda shade_body_tbl,x
+    sta wall_d
+    lda shade_d64_tbl,x
+    sta wall_d64
+    lda shade_lt_tbl,x
+    sta emit_lt
+.else
+    ; light (palette bit 6): dark when 2*sector + light2 >= 6; the
     ; half-band below the threshold (== 5) dissolves by column parity —
     ; a hard 2-level step read as a vertical band across long walls
     lda rzh1
@@ -3426,33 +4763,28 @@ do_seg:
     lda #0
 @lset:
     sta emit_lt
+.endif
     ; sub-tile pixel remainders of the front boundaries (acc bits 4-6)
-    lda ytop_acc
-    and #$70
-    lsr
-    lsr
-    lsr
-    lsr
+    ldx ytop_acc
+    lda shr4_and7_tbl,x
     sta ek_top
-    lda ybot_acc
-    and #$70
-    lsr
-    lsr
-    lsr
-    lsr
+    ldx ybot_acc
+    lda shr4_and7_tbl,x
     sta ek_bot
-    ; v offsets (signed acc>>7, clamped so row math stays in 8-bit range)
+    ; v offsets (signed acc>>7, clamped via LUT so row math stays in 8-bit range)
     lda ytop_acc
     asl
     lda ytop_acc+1
     rol
-    jsr clamp60
+    tax
+    lda clamp60_tbl,x
     sta vtop
     lda ybot_acc
     asl
     lda ybot_acc+1
     rol
-    jsr clamp60
+    tax
+    lda clamp60_tbl,x
     sta vbot
     lda two_sided
     beq :+
@@ -3460,16 +4792,63 @@ do_seg:
     asl
     lda btop_acc+1
     rol
-    jsr clamp60
+    tax
+    lda clamp60_tbl,x
     sta vbtop
     lda bbot_acc
     asl
     lda bbot_acc+1
     rol
-    jsr clamp60
+    tax
+    lda clamp60_tbl,x
     sta vbbot
-:   jsr emit_column_m5
+:
+.ifdef E1M1
+    ; Precompute next-column front heights ONCE: reused by draw_solid_seams,
+    ; draw_upper_seam, draw_lower_seam, emit_edges, and @advance_drawn.
+    lda ytop_acc
+    clc
+    adc ytop_step
+    sta ytop_next
+    lda ytop_acc+1
+    adc ytop_step+1
+    sta ytop_next+1
+    lda ybot_acc
+    clc
+    adc ybot_step
+    sta ybot_next
+    lda ybot_acc+1
+    adc ybot_step+1
+    sta ybot_next+1
+    jsr emit_column_m5
+    lda ytop_next
+    sta ytop_acc
+    lda ytop_next+1
+    sta ytop_acc+1
+    lda ybot_next
+    sta ybot_acc
+    lda ybot_next+1
+    sta ybot_acc+1
+    jmp @advance_rest
+.else
+    jsr emit_column_m5
+.endif
 @advance:
+    lda ytop_acc
+    clc
+    adc ytop_step
+    sta ytop_acc
+    lda ytop_acc+1
+    adc ytop_step+1
+    sta ytop_acc+1
+    lda ybot_acc
+    clc
+    adc ybot_step
+    sta ybot_acc
+    lda ybot_acc+1
+    adc ybot_step+1
+    sta ybot_acc+1
+@advance_rest:
     lda rzh1
     clc
     adc rzstep
@@ -3496,21 +4875,7 @@ do_seg:
     lda persp_cnt
     beq :+
     dec persp_cnt
-:   lda ytop_acc
-    clc
-    adc ytop_step
-    sta ytop_acc
-    lda ytop_acc+1
-    adc ytop_step+1
-    sta ytop_acc+1
-    lda ybot_acc
-    clc
-    adc ybot_step
-    sta ybot_acc
-    lda ybot_acc+1
-    adc ybot_step+1
-    sta ybot_acc+1
-    lda two_sided
+:   lda two_sided
     beq :+
     lda btop_acc
     clc
@@ -3553,6 +4918,17 @@ emit_column_m5:
     lda dst_nt+1
     adc #$02
     sta dst_ex+1
+.ifdef E1M1
+    lda seg_style
+    sta cur_style
+    lda #0
+    sta ew_top
+    sta ew_bot
+    lda emit_lt
+    sta edge_top_ex
+    lda wall_d64
+    sta edge_top_d64
+.else
     ; slice pointers + ramp default to the mid/upper texture
     lda sl_tp
     sta cur_tp
@@ -3575,11 +4951,13 @@ emit_column_m5:
     sta ew_bot
     lda emit_lt
     sta edge_top_ex
+.endif
     ; t = clamp(10 - vtop, [0,20], then [ceil0, floor0])   (vtop signed)
     lda #10
     sec
     sbc vtop
-    jsr clamp_row
+    tax
+    lda clamp_row_tbl,x
     cmp ceil0
     bcs :+
     lda ceil0
@@ -3591,7 +4969,8 @@ emit_column_m5:
     lda vbot
     clc
     adc #10
-    jsr clamp_row
+    tax
+    lda clamp_row_tbl,x
     cmp ceil0
     bcs :+
     lda ceil0
@@ -3601,6 +4980,23 @@ emit_column_m5:
 :   sta b_row
     ; ceiling [ceil0, t)
     ldy ceil0
+.ifdef E1M1
+    cpy t_row
+    bcs @cedone
+    tya
+    clc
+    adc fl_thr          ; seg_light * 20 + ceil0
+    tax
+@ce:
+    lda ceil_grad_lut,x
+    sta (dst_nt),y
+    lda #CEIL_EX
+    sta (dst_ex),y
+    inx
+    iny
+    cpy t_row
+    bcc @ce
+.else
 @ce:
     cpy t_row
     bcs @cedone
@@ -3610,17 +5006,36 @@ emit_column_m5:
     sta (dst_ex),y
     iny
     bne @ce
+.endif
 @cedone:
     lda two_sided
     beq @solid
     jmp @portal
 @solid:
-    ; wall [t, b): class from span = clamp(vtop + vbot, 1..20)  (signed sum)
+    ; wall [t, b): span = vtop + vbot (signed)
     lda vtop
     clc
     adc vbot
     beq @sliver
     bmi @swdone
+.ifdef E1M1
+    pha                 ; save part_span (1..120)
+    jsr setup_wall_part
+    lda wall_ex_hi
+    sta edge_top_ex
+    lda wall_d64
+    sta edge_top_d64
+    lda #10
+    sec
+    sbc vtop
+    sta raw_top
+    lda t_row
+    sta ers
+    lda b_row
+    sta ere
+    pla                 ; A = part_span
+    jsr emit_wall_run
+.else
     jsr set_period_slice
     lda exbyte
     sta edge_top_ex
@@ -3633,23 +5048,33 @@ emit_column_m5:
     lda b_row
     sta ere
     jsr emit_wall_run
+.endif
     lda #1
     sta ew_top
     sta ew_bot
     bne @swdone
 @sliver:
-    ; zero-row wall: the boundary fractions still hold up to 7px of wall
-    ; on each side of the row line — arm emit_edges instead of vanishing
-    ; (distant walls used to pop in/out of existence here)
+    ; zero-row wall: retain sub-tile edges instead of vanishing
+.ifdef E1M1
+    jsr setup_wall_part
+    lda wall_ex_hi
+    sta edge_top_ex
+    lda wall_d64
+    sta edge_top_d64
+.else
     lda #0
-    jsr set_slice       ; retain the texture's baked warm/cool ramp
+    jsr set_slice
     lda exbyte
     sta edge_top_ex
+.endif
     lda #1
     sta ew_top
     sta ew_bot
 @swdone:
     ; floor [b, floor0)
+.ifdef E1M1
+    jsr emit_floor_run
+.else
     ldy b_row
 @fl:
     cpy floor0
@@ -3674,12 +5099,17 @@ emit_column_m5:
     iny
     bne @fl
 @fldone:
+.endif
     jsr emit_edges
     ldy cur_col
     lda #VIEW_ROWS
     sta ceil_clip,y
     lda #0
     sta floor_clip,y
+    ldx col_byte_tbl,y
+    lda open_mask,x
+    and col_nbit_tbl,y
+    sta open_mask,x
     inc solid_cnt
     rts
 @portal:
@@ -3687,7 +5117,8 @@ emit_column_m5:
     lda #10
     sec
     sbc vbtop
-    jsr clamp_row
+    tax
+    lda clamp_row_tbl,x
     cmp t_row
     bcs :+
     lda t_row
@@ -3699,7 +5130,8 @@ emit_column_m5:
     lda vbbot
     clc
     adc #10
-    jsr clamp_row
+    tax
+    lda clamp_row_tbl,x
     cmp bt_row
     bcs :+
     lda bt_row
@@ -3715,6 +5147,24 @@ emit_column_m5:
     jmp @noupper
 :
     beq @upsliver
+.ifdef E1M1
+    pha                 ; save part_span
+    jsr setup_wall_part
+    lda wall_ex_hi
+    sta edge_top_ex
+    lda wall_d64
+    sta edge_top_d64
+    lda #10
+    sec
+    sbc vtop
+    sta raw_top
+    lda t_row
+    sta ers
+    lda bt_row
+    sta ere
+    pla                 ; A = part_span
+    jsr emit_wall_run
+.else
     jsr set_period_slice
     lda exbyte
     sta edge_top_ex
@@ -3727,12 +5177,12 @@ emit_column_m5:
     lda bt_row
     sta ere
     jsr emit_wall_run
+.endif
     lda #1
     sta ew_top
     bne @noupper
 @upsliver:
-    ; Front/back ceilings share a tile row.  Encode both fractions so the
-    ; wall strip stays at its true interior position instead of a tile edge.
+    ; Front/back ceilings share a tile row.
     lda ytop_acc
     sec
     sbc btop_acc
@@ -3772,14 +5222,22 @@ emit_column_m5:
     adc #PORTAL_TOP_BASE
     sta edge_top_tile
 @upselected:
+.ifdef E1M1
+    jsr setup_wall_part
+    lda wall_ex_hi
+    sta edge_top_ex
+    lda wall_d64
+    sta edge_top_d64
+.else
     lda #0              ; zero-row upper wall: preserve its texture ramp
     jsr set_slice
     lda exbyte
     sta edge_top_ex
+.endif
     lda #2              ; flat a/b edge shape from the portal-part thickness
     sta ew_top
 @noupper:
-    ; lower wall [bb, b): span_l = vbot - vbbot (signed); off = y - (10+vbbot)
+    ; lower wall [bb, b): span_l = vbot - vbbot (signed)
     lda vbot
     sec
     sbc vbbot
@@ -3787,6 +5245,22 @@ emit_column_m5:
     jmp @nolower
 :
     beq @losliver
+.ifdef E1M1
+    pha                 ; save part_span
+    lda seg_style_l
+    sta cur_style
+    jsr setup_wall_part
+    lda vbbot
+    clc
+    adc #10
+    sta raw_top
+    lda bb_row
+    sta ers
+    lda b_row
+    sta ere
+    pla                 ; A = part_span
+    jsr emit_wall_run
+.else
     lda sl_tp_l         ; lower wall uses its own texture + ramp
     sta cur_tp
     lda sl_tp_l+1
@@ -3816,12 +5290,12 @@ emit_column_m5:
     lda b_row
     sta ere
     jsr emit_wall_run
+.endif
     lda #1
     sta ew_bot
     bne @nolower
 @losliver:
-    ; Front/back floors share a tile row.  Encode both fractions so the step
-    ; occupies its true interior band and retains portal pixels above it.
+    ; Front/back floors share a tile row.
     lda ybot_acc
     sec
     sbc bbot_acc
@@ -3833,6 +5307,15 @@ emit_column_m5:
     lda mtmp
     beq @nolower
 @loencode:
+.ifdef E1M1
+    ; Use Bayer sloped bottom edge instead of black-backed PORTAL_BOT_BASE
+    ; so sub-tile steps never paint black bands across the portal opening.
+    lda seg_style_l
+    sta cur_style
+    jsr setup_wall_part
+    lda #1
+    sta ew_bot
+.else
     lda bbot_acc
     and #$70
     .repeat 4
@@ -3879,8 +5362,12 @@ emit_column_m5:
     jsr set_slice
     lda #2
     sta ew_bot
+.endif
 @nolower:
     ; floor [b, floor0)
+.ifdef E1M1
+    jsr emit_floor_run
+.else
     ldy b_row
 @pfl:
     cpy floor0
@@ -3905,6 +5392,7 @@ emit_column_m5:
     iny
     bne @pfl
 @pfldone:
+.endif
     jsr emit_edges
     ; narrow the clip window to the portal opening
     ldy cur_col
@@ -3914,8 +5402,485 @@ emit_column_m5:
     sta floor_clip,y
     cmp bt_row
     bne :+
+    ldx col_byte_tbl,y
+    lda open_mask,x
+    and col_nbit_tbl,y
+    sta open_mask,x
     inc solid_cnt       ; portal closed on this column
 :   rts
+
+.ifdef E1M1
+
+; ---------------------------------------------------------------------------
+; Option A wall & floor helpers: clean Bayer 4x4 dithered architectural tiles
+; with perspective-correct vertical & horizontal seams.
+; ---------------------------------------------------------------------------
+emit_floor_run:
+    ldy b_row
+    cpy floor0
+    bcs @done
+    tya
+    clc
+    adc fl_thr          ; seg_light * 20 + b_row
+    tax
+@fl:
+    lda floor_grad_lut,x
+    sta (dst_nt),y
+    lda #FLOOR_EX       ; FLAT_BANK | $80 (bright cool/gray/nukage ramp)
+    sta (dst_ex),y
+    inx
+    iny
+    cpy floor0
+    bcc @fl
+@done:
+    rts
+
+.segment "FIXED"
+
+; Map signed 16-bit ystep (16 units = 1 px/col) -> (slope_idx << 1) in
+; {0,2,4,6,8,10,12} representing perspective shear dy in {-4,-2,-1,0,+1,+2,+4} px/col.
+step_to_slope2:
+    cpx #0
+    bmi @neg
+    bne @pos4
+    cmp #48
+    bcs @pos4
+    cmp #24
+    bcs @pos2
+    cmp #8
+    bcs @pos1
+    lda #6
+    rts
+@pos1:
+    lda #8
+    rts
+@pos2:
+    lda #10
+    rts
+@pos4:
+    lda #12
+    rts
+@neg:
+    cpx #$FF
+    bne @neg4
+    cmp #$D0                ; -48
+    bcc @neg4
+    cmp #$E8                ; -24
+    bcc @neg2
+    cmp #$F8                ; -8
+    bcc @neg1
+    lda #6
+    rts
+@neg1:
+    lda #4
+    rts
+@neg2:
+    lda #2
+    rts
+@neg4:
+    lda #0
+    rts
+
+; Half-slope table for rows closer to horizon (6..8 and 11..13):
+; -4->-2, -2->-1, -1->-1, 0->0, +1->+1, +2->+1, +4->+2.
+half_sl_tbl:
+    .byte 2, 0, 4, 0, 4, 0, 6, 0, 8, 0, 8, 0, 10
+
+; Option C: compute wall_ex_hi (ramp | pal_light), PRG codebook banks for top /
+; horizon / bottom slopes, and 8-byte-aligned VQ pointers cb_nt_ptr / cb_bk_ptr.
+setup_wall_part:
+    lda cur_style
+    and #$80
+    ora emit_lt
+    sta wall_ex_hi
+    lda cur_style
+    and #$0F
+    tay
+    lda style_cb_base,y     ; $90 (slots 0..7) or $91 (slots 8..15)
+    sta mtmp
+    clc
+    adc seg_sl_top
+    sta cb_bank_top
+    lda mtmp
+    clc
+    adc #6                  ; flat horizon slope (3 << 1)
+    sta cb_bank_mid
+    lda mtmp
+    clc
+    adc seg_sl_bot
+    sta cb_bank_bot
+    ldx wall_d
+    lda uacc+1
+    asl
+    and #$78                ; u_phase << 3
+    ora d_lo_bit,x
+    sta cb_nt_ptr
+    sta cb_bk_ptr
+    lda style_nt_hi,y       ; $A0 + ((cur_style & 7) << 2)
+    clc
+    adc d_hi_bit,x
+    sta cb_nt_ptr+1
+    clc
+    adc #2
+    sta cb_bk_ptr+1
+    rts
+
+style_cb_base:
+    .byte CB_BANK_BASE, CB_BANK_BASE, CB_BANK_BASE, CB_BANK_BASE
+    .byte CB_BANK_BASE, CB_BANK_BASE, CB_BANK_BASE, CB_BANK_BASE
+    .byte CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1
+    .byte CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1
+style_nt_hi:
+    .byte $A0, $A4, $A8, $AC, $B0, $B4, $B8, $BC
+    .byte $A0, $A4, $A8, $AC, $B0, $B4, $B8, $BC
+
+; Option C: fill interior wall run [ers, ere) from the 112KB 7-slope BX3D VQ
+; codebook mapped at $A000. Hoists PRG bank switches out of the per-row loop
+; with 5 distance-scaled horizon bands (0..5, 6..8, 9..10, 11..13, 14..19),
+; or 1 single bank switch when unsloped.
+; Input: A = part_span (1..120), ers, ere, raw_top.
+emit_wall_run:
+    cmp #64
+    bcc :+
+    lda #63
+:   tax
+    lda vstep_tbl,x
+    sta v_step
+    ldy ers
+    cpy ere
+    bcc :+
+    rts
+:   sty cur_row
+    ; Centered initial v_acc = (ers - raw_top) * v_step + (v_step >> 1)
+    tya
+    sec
+    sbc raw_top
+    beq @v0
+    bpl @vmul
+@v0:
+    lda #0
+    beq @vcenter
+@vmul:
+    sta MMC5_MULT_A
+    lda v_step
+    sta MMC5_MULT_B
+    lda MMC5_MULT_B
+    bne @vsat
+    lda MMC5_MULT_A
+@vcenter:
+    sta v_acc
+    lda v_step
+    lsr
+    clc
+    adc v_acc
+    bcc @vready
+@vsat:
+    lda #$FF
+@vready:
+    sta v_acc
+    ; Unsloped fast path: cb_bank_top == cb_bank_bot -> 1 bank switch total!
+    lda cb_bank_top
+    cmp cb_bank_bot
+    bne @sloped_split
+    sta MMC5_PRG_A000
+    lda ere
+    sta mtmp+1
+    jsr wall_subrun
+    lda #MAP_COMMON_BANK
+    sta MMC5_PRG_A000
+    rts
+@sloped_split:
+    ; Band 1: rows [cur_row, min(ere, 6)) -> full top slope
+    lda cur_row
+    cmp #6
+    bcs @band_htop
+    lda cb_bank_top
+    sta MMC5_PRG_A000
+    lda ere
+    cmp #6
+    bcc :+
+    lda #6
+:   sta mtmp+1
+    jsr wall_subrun
+    lda cur_row
+    cmp ere
+    bcs @wall_done
+@band_htop:
+    ; Band 2: rows [cur_row, min(ere, 9)) -> half top slope
+    lda cur_row
+    cmp #9
+    bcs @band_mid
+    ldx seg_sl_top
+    lda cb_bank_mid
+    sec
+    sbc #6
+    clc
+    adc half_sl_tbl,x
+    sta MMC5_PRG_A000
+    lda ere
+    cmp #9
+    bcc :+
+    lda #9
+:   sta mtmp+1
+    jsr wall_subrun
+    lda cur_row
+    cmp ere
+    bcs @wall_done
+@band_mid:
+    ; Band 3: rows [cur_row, min(ere, 11)) -> flat horizon
+    lda cur_row
+    cmp #11
+    bcs @band_hbot
+    lda cb_bank_mid
+    sta MMC5_PRG_A000
+    lda ere
+    cmp #11
+    bcc :+
+    lda #11
+:   sta mtmp+1
+    jsr wall_subrun
+    lda cur_row
+    cmp ere
+    bcs @wall_done
+@band_hbot:
+    ; Band 4: rows [cur_row, min(ere, 14)) -> half bottom slope
+    lda cur_row
+    cmp #14
+    bcs @band_bot
+    ldx seg_sl_bot
+    lda cb_bank_mid
+    sec
+    sbc #6
+    clc
+    adc half_sl_tbl,x
+    sta MMC5_PRG_A000
+    lda ere
+    cmp #14
+    bcc :+
+    lda #14
+:   sta mtmp+1
+    jsr wall_subrun
+    lda cur_row
+    cmp ere
+    bcs @wall_done
+@band_bot:
+    ; Band 5: rows [cur_row, ere) -> full bottom slope
+    lda cb_bank_bot
+    sta MMC5_PRG_A000
+    lda ere
+    sta mtmp+1
+    jsr wall_subrun
+@wall_done:
+    lda #MAP_COMMON_BANK    ; restore $A000 LUT01 / common map bank
+    sta MMC5_PRG_A000
+    rts
+
+; Tight inner row loop: draws rows [cur_row, mtmp+1) with bank already selected.
+wall_subrun:
+    ldx v_acc
+    ldy shr5_tbl,x          ; v_row = v_acc >> 5 (0..7)
+    lda (cb_nt_ptr),y       ; VQ tile ID
+    tax
+    lda (cb_bk_ptr),y       ; VQ CHR bank (11..59)
+    ora wall_ex_hi          ; | ramp | emit_lt
+    ldy cur_row
+    sta (dst_ex),y
+    txa
+    sta (dst_nt),y
+    lda v_acc
+    clc
+    adc v_step
+    sta v_acc
+    iny
+    sty cur_row
+    cpy mtmp+1
+    bcc wall_subrun
+    rts
+
+.segment "CODE"
+; ---------------------------------------------------------------------------
+; open_portal_seg: ultra-fast rasterizer for two-sided portals with NO upper
+; and NO lower wall (seg_bhc >= seg_hc and seg_bhf >= seg_hf). Skips ustep,
+; uoz, chunk_u, lighting, back-sector interpolators, wall runs, and emit_edges!
+; ---------------------------------------------------------------------------
+open_portal_seg:
+    ; Left-clip ONLY rzh1 if cx1 < 0
+    lda cx1+1
+    bpl @op_clipped
+    lda rzstep
+    ora rzstep+1
+    beq @op_clipped
+    lda #0
+    sec
+    sbc cx1
+    sta mul_b
+    lda #0
+    sbc cx1+1
+    sta mul_b+1
+    lda rzstep
+    sta mul_a
+    lda rzstep+1
+    sta mul_a+1
+    jsr mul16s16u
+    lda rzh1
+    clc
+    adc mul_r
+    sta rzh1
+    lda rzh1+1
+    adc mul_r+1
+    sta rzh1+1
+@op_clipped:
+    ; Only front ceiling/floor height interpolators needed (bt==t, bb==b)
+    lda seg_hc
+    jsr mul_h_rzh
+    sta ytop_acc
+    stx ytop_acc+1
+    lda seg_hc
+    jsr mul_h_step
+    sta ytop_step
+    stx ytop_step+1
+    lda seg_hf
+    jsr mul_h_rzh
+    sta ybot_acc
+    stx ybot_acc+1
+    lda seg_hf
+    jsr mul_h_step
+    sta ybot_step
+    stx ybot_step+1
+    lda col_l
+    sta cur_col
+@op_cl:
+    lda cur_col
+    cmp col_r
+    bcc :+
+    rts
+:   ldy cur_col
+    lda ceil_clip,y
+    cmp floor_clip,y
+    bcc :+
+    jmp @op_adv
+:   sta ceil0
+    lda floor_clip,y
+    sta floor0
+    inc cols_drawn
+    ; Compute column buffer pointers
+    tya
+    ora rf_backoff
+    tay
+    lda colbase_lo,y
+    sta dst_nt
+    lda colbase_hi,y
+    sta dst_nt+1
+    lda dst_nt
+    clc
+    adc #$80
+    sta dst_ex
+    lda dst_nt+1
+    adc #$02
+    sta dst_ex+1
+    ; t_row = clamp(10 - clamp60(ytop_acc >> 7), [ceil0, floor0])
+    lda ytop_acc
+    asl
+    lda ytop_acc+1
+    rol
+    tax
+    lda #10
+    sec
+    sbc clamp60_tbl,x
+    tax
+    lda clamp_row_tbl,x
+    cmp ceil0
+    bcs :+
+    lda ceil0
+:   cmp floor0
+    bcc :+
+    lda floor0
+:   sta t_row
+    ; b_row = clamp(10 + clamp60(ybot_acc >> 7), [ceil0, floor0])
+    lda ybot_acc
+    asl
+    lda ybot_acc+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    clc
+    adc #10
+    tax
+    lda clamp_row_tbl,x
+    cmp ceil0
+    bcs :+
+    lda ceil0
+:   cmp floor0
+    bcc :+
+    lda floor0
+:   sta b_row
+    ; Draw ceiling [ceil0, t_row)
+    ldy ceil0
+    cpy t_row
+    bcs @op_cedone
+    tya
+    clc
+    adc fl_thr
+    tax
+@op_ce:
+    lda ceil_grad_lut,x
+    sta (dst_nt),y
+    lda #CEIL_EX
+    sta (dst_ex),y
+    inx
+    iny
+    cpy t_row
+    bcc @op_ce
+@op_cedone:
+    ; Draw floor [b_row, floor0)
+    jsr emit_floor_run
+    ; Narrow clip window (bt_row == t_row, bb_row == b_row; guard b_row < t_row)
+    ldy cur_col
+    lda b_row
+    cmp t_row
+    bcs @op_clip_ok
+    sta ceil_clip,y
+    sta floor_clip,y
+    jmp @op_close_col
+@op_clip_ok:
+    lda t_row
+    sta ceil_clip,y
+    lda b_row
+    sta floor_clip,y
+    cmp t_row
+    bne @op_adv
+@op_close_col:
+    ldx col_byte_tbl,y
+    lda open_mask,x
+    and col_nbit_tbl,y
+    sta open_mask,x
+    inc solid_cnt
+@op_adv:
+    lda ytop_acc
+    clc
+    adc ytop_step
+    sta ytop_acc
+    lda ytop_acc+1
+    adc ytop_step+1
+    sta ytop_acc+1
+    lda ybot_acc
+    clc
+    adc ybot_step
+    sta ybot_acc
+    lda ybot_acc+1
+    adc ybot_step+1
+    sta ybot_acc+1
+    inc cur_col
+    jmp @op_cl
+
+d_lo_bit:
+    .byte $00, $80, $00, $80
+d_hi_bit:
+    .byte 0, 0, 1, 1
+
+.segment "CODE"
+
+.else
 
 set_period_slice:
     ; Select scale from one projected native texture period, not geometric
@@ -4048,164 +6013,51 @@ set_slice:              ; A = class index -> tile_base, eclh, exbyte
     sta exbyte
     rts
 
+emit_wall_run:          ; rows [ers, ere), wrapping one native texture period
+    ldy ers
+@wrap_row:
+    cpy ere
+    bcs @wrap_done
+    tya
+    clc
+    adc eob
+    bpl :+
+    lda #0
+:   ldx vshift
+    beq :++
+:   lsr
+    dex
+    bne :-
+:   clc
+    adc phase_row
+@wrap_period:
+    cmp eclh
+    bcc :+
+    sbc eclh            ; carry is set by cmp
+    jmp @wrap_period
+:   clc
+    adc tile_base
+    sta (dst_nt),y
+    lda exbyte
+    sta (dst_ex),y
+    iny
+    jmp @wrap_row
+@wrap_done:
+    rts
+
+.endif
+
 ; ---------------------------------------------------------------------------
-; emit_edges: pixel-precision silhouettes. When a wall run was drawn at the
-; front ceiling/floor boundary and the boundary has a sub-tile remainder,
-; overwrite the adjacent flat row with a shared edge tile (ceiling color
-; above / flat wall color below, or wall above / floor color below). Skipped
-; when the boundary was clipped (raw row != clamped row) or out of window.
+; emit_edges: pixel-precision silhouettes.
 ; ---------------------------------------------------------------------------
 emit_edges:
 .ifdef E1M1
-    ; Sloped silhouette tiles (EDGE_BANK): boundary ramps from this
-    ; column's fraction (a = ek) to the next column's (b, from acc+step,
-    ; clamped 7/0 when the boundary exits the row) -- kills the 8px
-    ; stairstep on sloped wall tops/bottoms. Tile = a*8+b (+64 bottom).
-    lda ew_top
-    beq @net
-    lda #10
-    sec
-    sbc vtop
-    cmp t_row
-    bne @net            ; boundary was clip-adjusted -> no edge
-    lda t_row
-    cmp ceil0
-    beq @net            ; no room above inside the clip window
-    bcc @net
-    lda ew_top
-    cmp #2
-    bne :+
-    ldy t_row
-    dey
-    lda edge_top_tile
-    sta (dst_nt),y
-    lda edge_top_ex
-    and #$C0
-    ora #FLAT_BANK
-    sta (dst_ex),y
-    jmp @net
-:
-    lda ytop_acc
-    clc
-    adc ytop_step
-    sta mtmp
-    lda ytop_acc+1
-    adc ytop_step+1
-    sta mtmp+1
-    lda mtmp
-    asl
-    lda mtmp+1
-    rol                 ; A = next column's boundary row (acc2 >> 7)
-    sta mtmp+2
-    lda ytop_acc
-    asl
-    lda ytop_acc+1
-    rol                 ; A = this column's boundary row
-    cmp mtmp+2
-    beq @tsame          ; equality is wrap-safe; direction comes from the
-    lda ytop_step+1     ; step sign (unsigned row compare mis-clamped at
-    bmi @tfell          ; the horizon where the accumulator crosses zero)
-    lda #7              ; boundary rises out of this row
-    bne @tb
-@tfell:
-    lda #0
-    beq @tb
-@tsame:
-    lda mtmp
-    lsr
-    lsr
-    lsr
-    lsr
-    and #7
-@tb:
-    sta mtmp+3          ; b
-    ora ek_top
-    beq @net            ; flat empty boundary
-    lda ek_top
-    asl
-    asl
-    asl
-    ora mtmp+3
-    ldy t_row
-    dey
-    sta (dst_nt),y
-    lda edge_top_ex
-    and #$C0
-    ora #EDGE_BANK
-    sta (dst_ex),y
-@net:
-    lda ew_bot
-    beq @neb
-    lda vbot
-    clc
-    adc #10
-    cmp b_row
-    bne @neb
-    lda b_row
-    cmp floor0
-    bcs @neb
-    lda ew_bot
-    cmp #2
-    bne :+
-    ldy b_row
-    lda edge_bot_tile
-    sta (dst_nt),y
-    lda exbyte
-    and #$C0
-    ora #FLAT_BANK
-    sta (dst_ex),y
-    jmp @neb
-:
-    lda ybot_acc
-    clc
-    adc ybot_step
-    sta mtmp
-    lda ybot_acc+1
-    adc ybot_step+1
-    sta mtmp+1
-    lda mtmp
-    asl
-    lda mtmp+1
-    rol
-    sta mtmp+2
-    lda ybot_acc
-    asl
-    lda ybot_acc+1
-    rol
-    cmp mtmp+2
-    beq @bsame
-    lda ybot_step+1     ; step sign, wrap-safe (see top boundary)
-    bmi @brise
-    lda #7              ; boundary drops below this row -> full wall
-    bne @bb
-@brise:
-    lda #0
-    beq @bb
-@bsame:
-    lda mtmp
-    lsr
-    lsr
-    lsr
-    lsr
-    and #7
-@bb:
-    sta mtmp+3
-    ora ek_bot
-    beq @neb
-    lda ek_bot
-    asl
-    asl
-    asl
-    ora mtmp+3
-    clc
-    adc #64             ; bottom-boundary tile set
-    ldy b_row
-    sta (dst_nt),y
-    lda exbyte           ; prioritize the small wall feature's material ramp
-    and #$C0
-    ora #EDGE_BANK
-    sta (dst_ex),y
-@neb:
+    lda #EDGE_CODE_BANK
+    sta MMC5_PRG_A000
+    jsr emit_edges_e1m1
+    lda #MAP_COMMON_BANK
+    sta MMC5_PRG_A000
+    rts
 .else
     lda ew_top
     beq @net
@@ -4282,45 +6134,807 @@ emit_edges:
 .endif
     rts
 
-emit_wall_run:          ; rows [ers, ere), wrapping one native texture period
-    ldy ers
-@wrap_row:
-    cpy ere
-    bcs @wrap_done
-    tya
+.ifdef E1M1
+.segment "FIXED"
+; Option C lookup tables: strictly monotonic 8-level Bayer 4x4 luminance curve
+; (mean RGB luminance: 162 -> 120 -> 105 -> 82 -> 68 -> 48 -> 38 -> 22)
+shade_body_tbl:
+    .byte 0, 1, 0, 2, 1, 3, 2, 3
+shade_d64_tbl:
+    .byte $00, $40, $00, $80, $40, $C0, $80, $C0
+shade_lt_tbl:
+    .byte $00, $00, $40, $00, $40, $00, $40, $40
+; Sector light (0..3) -> base offset into floor_grad_lut / ceil_grad_lut
+light_row_off:
+    .byte 0, 20, 40, 60
+
+.segment "EDGECODE"
+; 256-byte LUT: signed delta A (-128..+127) -> clamp(A, -14, +14) * 8 (6 cyc!)
+clamp14_shl3_lut:
+    .repeat 15, i
+    .byte (i * 8)
+    .endrepeat
+    .repeat 113
+    .byte (14 * 8)
+    .endrepeat
+    .repeat 114
+    .byte <(-14 * 8)
+    .endrepeat
+    .repeat 14, i
+    .byte <((i - 14) * 8)
+    .endrepeat
+
+; Map shr4_and7 (0..7) -> min(8 - x, 7) for same-row portal edge fast path
+inv8_clamp7_tbl:
+    .byte 7, 7, 6, 5, 4, 3, 2, 1
+
+; Shift-adjusted linear fit of clipped diagonal ramp clamp(dl + (dr-dl)*t, 0, 8)
+; into baked slope tile endpoints (a, b) in [0..7] (where 7 encodes k=8).
+; Input: mtmp+0 = dl (s8), mtmp+1 = dr (s8). Output: mtmp+2 = a, mtmp+3 = b.
+edge_ab_from_d:
+    lda mtmp+0
+    sta mtmp+2
+    lda mtmp+1
+    sta mtmp+3
+    lda mtmp+0
+    bpl @dl_ge0
+    ; dl < 0: if dr <= 0 too, instant (0,0)!
+    lda mtmp+1
+    bmi @ret_00
+    beq @ret_00
+    lda mtmp+0
+    eor #$FF
     clc
-    adc eob
+    adc #1
+    lsr
+    sta vtmp
+    lda mtmp+1
+    sec
+    sbc vtmp
+    sta mtmp+3
+    lda #0
+    sta mtmp+2
+    beq @chk_dr
+@ret_00:
+    lda #0
+    sta mtmp+2
+    sta mtmp+3
+    rts
+@dl_ge0:
+    cmp #9
+    bcc @chk_dr
+    ; dl >= 9: if dr >= 8 too, instant (7,7)!
+    lda mtmp+1
+    bmi @dl_gt8_go
+    cmp #8
+    bcs @ret_77
+@dl_gt8_go:
+    lda mtmp+0
+    sec
+    sbc #8
+    lsr
+    clc
+    adc mtmp+1
+    sta mtmp+3
+    lda #7
+    sta mtmp+2
+    bne @chk_dr
+@ret_77:
+    lda #7
+    sta mtmp+2
+    sta mtmp+3
+    rts
+@chk_dr:
+    lda mtmp+1
+    bpl @dr_ge0
+    eor #$FF
+    clc
+    adc #1
+    lsr
+    sta vtmp
+    lda mtmp+0
+    sec
+    sbc vtmp
+    sta mtmp+2
+    lda #0
+    sta mtmp+3
+    beq @clamp
+@dr_ge0:
+    cmp #9
+    bcc @clamp
+    sec
+    sbc #8
+    lsr
+    clc
+    adc mtmp+0
+    sta mtmp+2
+    lda #7
+    sta mtmp+3
+@clamp:
+    lda mtmp+2
     bpl :+
     lda #0
-:   ldx vshift
-    beq :++
-:   lsr
-    dex
-    bne :-
-:   clc
-    adc phase_row
-@wrap_period:
-    cmp eclh
-    bcc :+
-    sbc eclh            ; carry is set by cmp
-    jmp @wrap_period
-:   clc
-    adc tile_base
-    sta (dst_nt),y
-    lda exbyte
-    sta (dst_ex),y
-    iny
-    jmp @wrap_row
-@wrap_done:
+    beq @a_ok
+:   cmp #8
+    bcc @a_ok
+    lda #7
+@a_ok:
+    sta mtmp+2
+    lda mtmp+3
+    bpl :+
+    lda #0
+    beq @b_ok
+:   cmp #8
+    bcc @b_ok
+    lda #7
+@b_ok:
+    sta mtmp+3
     rts
 
+; Compute clamped row loop bounds [cur_row .. ere] (inclusive) from signed
+; endpoints (rt_dx = R_L, rt_dx+1 = R_R) clipped to unsigned [A = min_lim .. X = max_lim].
+; Returns C clear if non-empty, C set if empty (skip loop).
+ee_clamp_range:
+    sta ers                 ; min_lim (unsigned 0..19)
+    stx ere                 ; max_lim (unsigned 0..19)
+    ; Signed compare rt_dx vs rt_dx+1 -> min in A, max in X
+    lda rt_dx
+    sec
+    sbc rt_dx+1
+    bvc :+
+    eor #$80
+:   bmi @rl_le_rr
+    lda rt_dx+1             ; R_min = R_R
+    ldx rt_dx               ; R_max = R_L
+    jmp @got_mm
+@rl_le_rr:
+    lda rt_dx               ; R_min = R_L
+    ldx rt_dx+1             ; R_max = R_R
+@got_mm:
+    ; Clamp R_min up to ers (>= 0)
+    ora #0
+    bmi @use_min_lim
+    cmp ers
+    bcs @rmin_ok
+@use_min_lim:
+    lda ers
+@rmin_ok:
+    sta cur_row
+    ; Clamp R_max down to ere
+    txa
+    bmi @empty              ; R_max < 0 -> entirely above screen
+    cmp ere
+    bcc @rmax_ok
+    lda ere
+@rmax_ok:
+    sta ere
+    cmp cur_row
+    bcc @empty              ; R_max < R_min -> empty
+    clc
+    rts
+@empty:
+    sec
+    rts
+
+; ---------------------------------------------------------------------------
+; emit_edges_e1m1: multi-row shift-adjusted diagonal silhouette edge tracing
+; for outer top/bottom edges + sloped portal upper lintel & lower step edges.
+; Uses zero extra CHR tiles; fast-paths flat/same-row columns with zero overhead.
+; ---------------------------------------------------------------------------
+ee_write_top_tile:          ; Y = row, mtmp+2 = a (0..7), mtmp+3 = b (0..7)
+    lda mtmp+2
+    asl
+    asl
+    asl
+    ora mtmp+3
+    ora edge_top_d64
+    sta (dst_nt),y
+    lda #SLOPE_TOP_BANK
+    cpy #5
+    bcs @tset
+    ldx seg_light
+    bne @tset
+    ldx edge_top_ex
+    bpl @tset
+    lda #SLOPE_TOP_NEAR
+@tset:
+    sta vtmp
+    lda edge_top_ex
+    and #$C0
+    ora vtmp
+    sta (dst_ex),y
+    rts
+
+ee_write_bot_tile:          ; Y = row, mtmp+2 = a (0..7), mtmp+3 = b (0..7)
+    lda mtmp+2
+    asl
+    asl
+    asl
+    ora mtmp+3
+    ora wall_d64
+    sta (dst_nt),y
+    lda wall_ex_hi
+    bpl @bwarm
+    tya
+    clc
+    adc fl_thr
+    tax
+    lda floor_grad_lut,x
+    sec
+    sbc #FLOOR_GRAD_BASE
+    cmp #8
+    bcc :+
+    lda #7
+:   clc
+    adc #SLOPE_BOT_COOL_0
+    bne @bset
+@bwarm:
+    lda #SLOPE_BOT_WARM
+@bset:
+    sta vtmp
+    lda wall_ex_hi
+    and #$C0
+    ora vtmp
+    sta (dst_ex),y
+    rts
+
+emit_edges_e1m1:
+    ; ================= 1. OUTER TOP EDGE =================
+    lda ew_top
+    bne :+
+    jmp @do_bot
+:   cmp #2
+    bne @top_sloped
+    ; Zero-row portal upper sliver (flat strip)
+    lda #10
+    sec
+    sbc vtop
+    cmp t_row
+    beq :+
+    jmp @do_bot
+:   lda t_row
+    cmp ceil0
+    beq @do_bot_j
+    bcc @do_bot_j
+    ldy t_row
+    dey
+    lda edge_top_tile
+    sta (dst_nt),y
+    lda edge_top_ex
+    and #$C0
+    ora #FLAT_BANK
+    sta (dst_ex),y
+@do_bot_j:
+    jmp @do_bot
+
+@top_sloped:
+    ; Compute vtop_next = clamp60_tbl[ytop_next >> 7]
+    lda ytop_next
+    asl
+    lda ytop_next+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vmask               ; vtop_next
+    cmp vtop
+    bne @top_multirow
+    ; --- Same-row fast path (~75% of columns) ---
+    lda #10
+    sec
+    sbc vtop
+    cmp t_row
+    bne @do_bot_j
+    lda t_row
+    cmp ceil0
+    beq @do_bot_j
+    bcc @do_bot_j
+    ldx ytop_next
+    lda shr4_and7_tbl,x
+    sta mtmp+3
+    ora ek_top
+    beq @do_bot_j
+    lda ek_top
+    sta mtmp+2
+    ldy t_row
+    dey
+    jsr ee_write_top_tile
+    jmp @do_bot
+
+@top_multirow:
+    ; Fast off-screen reject: both vtop and vtop_next >= 10 -> R_L,R_R < 0
+    cmp #10
+    bcc @top_mr_go
+    lda vtop
+    cmp #10
+    bcs @do_bot_j
+@top_mr_go:
+    ; --- Multi-row diagonal top edge tracing ---
+    lda #9
+    sec
+    sbc vtop
+    sta rt_dx               ; R_L = 9 - vtop
+    lda #9
+    sec
+    sbc vmask
+    sta rt_dx+1             ; R_R = 9 - vtop_next
+    lda ek_top
+    sta rt_dy               ; ek_L
+    ldx ytop_next
+    lda shr4_and7_tbl,x
+    sta rt_dy+1             ; ek_R
+    ; Max inclusive row = (two_sided ? bt_row : b_row) - 1
+    lda two_sided
+    beq :+
+    lda bt_row
+    jmp @top_lim
+:   lda b_row
+@top_lim:
+    beq @do_bot_j
+    sec
+    sbc #1
+    tax
+    lda ceil0
+    jsr ee_clamp_range
+    bcs @do_bot_j
+@top_loop:
+    lda cur_row
+    sec
+    sbc rt_dx
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy
+    sta mtmp+0              ; dl = (R - R_L)*8 + ek_L
+    lda cur_row
+    sec
+    sbc rt_dx+1
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy+1
+    sta mtmp+1              ; dr = (R - R_R)*8 + ek_R
+    jsr edge_ab_from_d
+    ldy cur_row
+    lda mtmp+2
+    ora mtmp+3
+    bne @top_nz
+    ; (0,0): erase protruding square wall tile back to ceiling if R >= t_row
+    cpy t_row
+    bcc @top_next
+    tya
+    clc
+    adc fl_thr
+    tax
+    lda ceil_grad_lut,x
+    sta (dst_nt),y
+    lda #CEIL_EX
+    sta (dst_ex),y
+    jmp @top_next
+@top_nz:
+    lda mtmp+2
+    and mtmp+3
+    cmp #7
+    bne @top_slope_wr
+    ; (7,7): fill full wall if R < t_row, else keep textured VQ tile!
+    cpy t_row
+    bcs @top_next
+@top_slope_wr:
+    jsr ee_write_top_tile
+@top_next:
+    inc cur_row
+    lda cur_row
+    cmp ere
+    bcc @top_loop
+    beq @top_loop
+
+    ; ================= 2. OUTER BOTTOM EDGE =================
+@do_bot:
+    lda ew_bot
+    bne :+
+    jmp @do_portal_edges
+:   lda ybot_next
+    asl
+    lda ybot_next+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vmask               ; vbot_next
+    cmp vbot
+    bne @bot_multirow
+    ; --- Same-row fast path (~75% of columns) ---
+    lda vbot
+    clc
+    adc #10
+    cmp b_row
+    bne @dp_j
+    lda b_row
+    cmp floor0
+    bcs @dp_j
+    ldx ybot_next
+    lda shr4_and7_tbl,x
+    sta mtmp+3
+    ora ek_bot
+    beq @dp_j
+    ; Warm anti-sawtooth: skip 1px warm speck (a+b <= 2) to keep clean gray floor
+    lda wall_ex_hi
+    bmi @bot_fast_wr
+    lda ek_bot
+    clc
+    adc mtmp+3
+    cmp #3
+    bcc @dp_j
+@bot_fast_wr:
+    lda ek_bot
+    sta mtmp+2
+    ldy b_row
+    jsr ee_write_bot_tile
+@dp_j:
+    jmp @do_portal_edges
+
+@bot_multirow:
+    ; Fast off-screen reject: both vbot and vbot_next >= 10 -> R_L,R_R >= 20
+    cmp #10
+    bcc @bot_mr_go
+    lda vbot
+    cmp #10
+    bcs @dp_j
+@bot_mr_go:
+    ; --- Multi-row diagonal bottom edge tracing ---
+    lda vbot
+    clc
+    adc #10
+    sta rt_dx               ; R_L = 10 + vbot
+    lda vmask
+    clc
+    adc #10
+    sta rt_dx+1             ; R_R = 10 + vbot_next
+    lda ek_bot
+    sta rt_dy               ; ek_L
+    ldx ybot_next
+    lda shr4_and7_tbl,x
+    sta rt_dy+1             ; ek_R
+    lda floor0
+    beq @dp_j
+    sec
+    sbc #1
+    tax                     ; max_lim = floor0 - 1
+    lda two_sided
+    beq :+
+    lda bb_row              ; min_lim = bb_row (portal lower wall)
+    jmp @bot_lim
+:   lda t_row               ; min_lim = t_row (solid wall)
+@bot_lim:
+    jsr ee_clamp_range
+    bcs @dp_j
+@bot_loop:
+    lda rt_dx
+    sec
+    sbc cur_row
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy
+    sta mtmp+0              ; dl = (R_L - R)*8 + ek_L
+    lda rt_dx+1
+    sec
+    sbc cur_row
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy+1
+    sta mtmp+1              ; dr = (R_R - R)*8 + ek_R
+    jsr edge_ab_from_d
+    ; Warm anti-sawtooth: treat tiny warm speck (a+b <= 2) as clean floor
+    lda wall_ex_hi
+    bmi @bot_chk_ab
+    lda mtmp+2
+    clc
+    adc mtmp+3
+    cmp #3
+    bcs @bot_chk_ab
+    lda #0
+    sta mtmp+2
+    sta mtmp+3
+@bot_chk_ab:
+    ldy cur_row
+    lda mtmp+2
+    ora mtmp+3
+    bne @bot_nz
+    ; (0,0): erase protruding square wall tile back to floor if R < b_row
+    cpy b_row
+    bcs @bot_next
+    tya
+    clc
+    adc fl_thr
+    tax
+    lda floor_grad_lut,x
+    sta (dst_nt),y
+    lda #FLOOR_EX
+    sta (dst_ex),y
+    jmp @bot_next
+@bot_nz:
+    lda mtmp+2
+    and mtmp+3
+    cmp #7
+    bne @bot_slope_wr
+    ; (7,7): fill full wall if R >= b_row, else keep textured VQ tile!
+    cpy b_row
+    bcc @bot_next
+@bot_slope_wr:
+    jsr ee_write_bot_tile
+@bot_next:
+    inc cur_row
+    lda cur_row
+    cmp ere
+    bcc @bot_loop
+    beq @bot_loop
+
+    ; ================= 3. PORTAL INTERIOR SLOPED EDGES =================
+@do_portal_edges:
+    lda two_sided
+    bne :+
+    rts
+:   ; 3A. Upper lintel bottom edge (strictly inside [t_row .. bt_row - 1])
+    lda ew_top
+    cmp #1
+    bne @do_pbot_j
+    lda t_row
+    cmp bt_row
+    bcs @do_pbot_j
+    lda btop_step
+    ora btop_step+1
+    bne :+
+@do_pbot_j:
+    jmp @do_pbot
+:   lda btop_acc
+    clc
+    adc btop_step
+    sta mul_a
+    lda btop_acc+1
+    adc btop_step+1
+    sta mul_a+1
+    lda mul_a
+    asl
+    lda mul_a+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vmask               ; vbtop_next
+    cmp vbtop
+    bne @ptop_multirow
+    ; --- Same-row fast path for portal upper lintel ---
+    lda #9
+    sec
+    sbc vbtop
+    bmi @do_pbot_j
+    cmp t_row
+    bcc @do_pbot_j
+    cmp bt_row
+    bcs @do_pbot_j
+    tay
+    ldx btop_acc
+    lda shr4_and7_tbl,x
+    tax
+    lda inv8_clamp7_tbl,x
+    sta mtmp+2
+    ldx mul_a
+    lda shr4_and7_tbl,x
+    tax
+    lda inv8_clamp7_tbl,x
+    sta mtmp+3
+    and mtmp+2
+    cmp #7
+    beq @do_pbot_j
+    lda mtmp+2
+    asl
+    asl
+    asl
+    ora mtmp+3
+    ora edge_top_d64
+    sta (dst_nt),y
+    lda edge_top_ex
+    and #$C0
+    ora #SLOPE_BOT_WARM
+    sta (dst_ex),y
+    jmp @do_pbot
+@ptop_multirow:
+    lda #9
+    sec
+    sbc vbtop
+    sta rt_dx               ; R_L = 9 - vbtop
+    lda #9
+    sec
+    sbc vmask
+    sta rt_dx+1             ; R_R = 9 - vbtop_next
+    ldx btop_acc
+    lda #8
+    sec
+    sbc shr4_and7_tbl,x
+    sta rt_dy               ; ek_L = 8 - ek_btop
+    ldx mul_a
+    lda #8
+    sec
+    sbc shr4_and7_tbl,x
+    sta rt_dy+1             ; ek_R = 8 - ek_btop_next
+    ldx bt_row
+    dex
+    lda t_row
+    jsr ee_clamp_range
+    bcs @do_pbot
+@ptop_loop:
+    lda rt_dx
+    sec
+    sbc cur_row
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy
+    sta mtmp+0
+    lda rt_dx+1
+    sec
+    sbc cur_row
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy+1
+    sta mtmp+1
+    jsr edge_ab_from_d
+    lda mtmp+2
+    and mtmp+3
+    cmp #7
+    beq @ptop_next          ; full wall -> keep textured VQ tile
+    ldy cur_row
+    lda mtmp+2
+    asl
+    asl
+    asl
+    ora mtmp+3
+    ora edge_top_d64
+    sta (dst_nt),y
+    lda edge_top_ex
+    and #$C0
+    ora #SLOPE_BOT_WARM     ; wall above, dark doorway shadow below
+    sta (dst_ex),y
+@ptop_next:
+    inc cur_row
+    lda cur_row
+    cmp ere
+    bcc @ptop_loop
+    beq @ptop_loop
+
+@do_pbot:
+    ; 3B. Lower step top edge (strictly inside [bb_row .. b_row - 1])
+    lda ew_bot
+    cmp #1
+    bne @pdone_j
+    lda bb_row
+    cmp b_row
+    bcs @pdone_j
+    lda bbot_step
+    ora bbot_step+1
+    bne :+
+@pdone_j:
+    rts
+:   lda bbot_acc
+    clc
+    adc bbot_step
+    sta mul_a
+    lda bbot_acc+1
+    adc bbot_step+1
+    sta mul_a+1
+    lda mul_a
+    asl
+    lda mul_a+1
+    rol
+    tax
+    lda clamp60_tbl,x
+    sta vmask               ; vbbot_next
+    cmp vbbot
+    bne @pbot_multirow
+    ; --- Same-row fast path for portal lower step ---
+    lda vbbot
+    clc
+    adc #10
+    cmp bb_row
+    bcc @pdone_j
+    cmp b_row
+    bcs @pdone_j
+    tay
+    ldx bbot_acc
+    lda shr4_and7_tbl,x
+    tax
+    lda inv8_clamp7_tbl,x
+    sta mtmp+2
+    ldx mul_a
+    lda shr4_and7_tbl,x
+    tax
+    lda inv8_clamp7_tbl,x
+    sta mtmp+3
+    and mtmp+2
+    cmp #7
+    beq @pdone_j
+    lda mtmp+2
+    asl
+    asl
+    asl
+    ora mtmp+3
+    ora wall_d64
+    sta (dst_nt),y
+    lda wall_ex_hi
+    and #$C0
+    ora #SLOPE_TOP_BANK
+    sta (dst_ex),y
+    rts
+@pbot_multirow:
+    lda vbbot
+    clc
+    adc #10
+    sta rt_dx               ; R_L = 10 + vbbot
+    lda vmask
+    clc
+    adc #10
+    sta rt_dx+1             ; R_R = 10 + vbbot_next
+    ldx bbot_acc
+    lda #8
+    sec
+    sbc shr4_and7_tbl,x
+    sta rt_dy               ; ek_L = 8 - ek_bbot
+    ldx mul_a
+    lda #8
+    sec
+    sbc shr4_and7_tbl,x
+    sta rt_dy+1             ; ek_R = 8 - ek_bbot_next
+    ldx b_row
+    dex
+    lda bb_row
+    jsr ee_clamp_range
+    bcs @pdone
+@pbot_loop:
+    lda cur_row
+    sec
+    sbc rt_dx
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy
+    sta mtmp+0
+    lda cur_row
+    sec
+    sbc rt_dx+1
+    tax
+    lda clamp14_shl3_lut,x
+    clc
+    adc rt_dy+1
+    sta mtmp+1
+    jsr edge_ab_from_d
+    lda mtmp+2
+    and mtmp+3
+    cmp #7
+    beq @pbot_next          ; full wall -> keep textured VQ tile
+    ldy cur_row
+    lda mtmp+2
+    asl
+    asl
+    asl
+    ora mtmp+3
+    ora wall_d64
+    sta (dst_nt),y
+    lda wall_ex_hi
+    and #$C0
+    ora #SLOPE_TOP_BANK     ; wall below, dark step shadow above
+    sta (dst_ex),y
+@pbot_next:
+    inc cur_row
+    lda cur_row
+    cmp ere
+    bcc @pbot_loop
+    beq @pbot_loop
+@pdone:
+    rts
+.segment "CODE"
+.else
 light_sh:
     .byte $00, $40, $80, $C0
-
-; sector light -> first floor row at light-0 distance (z = 656/(row-10)
-; through the 96/160/288 light bands; light-3 sectors are dark throughout)
-fl_thr_tbl:
-    .byte 13, 15, 17, 32
 
 class_h_tbl:
     .byte 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 14, 16, 20
@@ -4338,6 +6952,12 @@ class_base_tbl:         ; cumulative phase counts per class
 
 span_class:             ; screen-row span -> smallest class >= span
     .byte 0, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 10, 11, 11, 12, 12, 13, 13, 13, 13
+.endif
+
+; sector light -> first floor row at light-0 distance (z = 656/(row-10)
+; through the 96/160/288 light bands; light-3 sectors are dark throughout)
+fl_thr_tbl:
+    .byte 13, 15, 17, 32
 
 ; compose-buffer column base addresses: [buf*32 + col] -> NT shadow + col*20
 colbase_lo:

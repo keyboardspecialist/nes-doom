@@ -19,6 +19,9 @@ tex_base_lo/hi[] (16-bit offsets) for pointer-based lookup in src/render.s.
 """
 import argparse
 import json
+import math
+import os
+from collections import Counter
 
 # Canonical 2C02 NES palette (RGB), indexed $00-$3F: row = luminance (0=dark),
 # column = hue (0 = gray).
@@ -852,8 +855,446 @@ def derive_palettes(ramp_bases):
             for v in base:
                 row, hue = v >> 4, v & 0x0F
                 r = row - light
-                pals.append(0x0F if r < 0 else (r << 4) | hue)
+                if r < 0:
+                    # Gray dark ramp uses $2D (dark charcoal) instead of $0F
+                    # black so dark floors and shaded cool walls keep tonal depth.
+                    pals.append(0x2D if hue == 0 else 0x0F)
+                else:
+                    pals.append((r << 4) | hue)
     return pals
+
+
+BAYER4 = (
+    ( 0,  8,  2, 10),
+    (12,  4, 14,  6),
+    ( 3, 11,  1,  9),
+    (15,  7, 13,  5),
+)
+
+# Smooth centered 4x4 Bayer offset in [-0.41, +0.41] for fine tone blending
+def _bayer_tone(tone, x, y, spread=0.82):
+    """Map continuous tone in [0.0..3.0] (0=black, 1=c3, 2=c2, 3=c1) to NES
+    color index {0, 3, 2, 1} using centered 4x4 Bayer ordered dithering."""
+    off = ((BAYER4[y & 3][x & 3] + 0.5) / 16.0 - 0.5) * spread
+    q = int(tone + 0.5 + off)
+    if q <= 0:
+        return 0
+    if q == 1:
+        return 3
+    if q == 2:
+        return 2
+    return 1
+
+
+# Mean wall tone for each baked density d=0..3 (matches L=0.5 of WAD textures)
+# Keeps d=2/3 readable in far hangar fog without crushing wall detail to black.
+WALL_TONE_BIAS = (0.90, 0.62, 0.38, 0.22)
+WALL_TONE_GAIN = (2.05, 1.85, 1.62, 1.38)
+
+
+def _bayer_wall(d, x, y):
+    """Smooth Bayer 4x4 silhouette fill matching the mid-tone of WAD shade d."""
+    t = WALL_TONE_BIAS[d] + 0.50 * WALL_TONE_GAIN[d]
+    return _bayer_tone(t, x, y, spread=0.78)
+
+
+# 10-level smooth Bayer 4x4 floor gradient (0=horizon dark .. 9=near hangar)
+# Continuous step curve eliminates flat mid-gray bands; subtle floor-plate seams on near rows.
+FLOOR_TONES = (0.08, 0.20, 0.35, 0.52, 0.72, 0.94, 1.18, 1.42, 1.64, 1.82)
+
+
+def _bayer_floor(level, x, y):
+    """10-level smooth Bayer 4x4 floor gradient with subtle hangar plate seams."""
+    lvl = max(0, min(9, level))
+    t = FLOOR_TONES[lvl]
+    # Subtle horizontal floor-plate joint on near floor levels (rows 17-19)
+    if lvl >= 7 and y == 7:
+        t = max(0.0, t - 0.35)
+    elif lvl >= 8 and y == 0:
+        t = min(2.3, t + 0.12)
+    return _bayer_tone(t, x, y, spread=0.88)
+
+
+def _bayer_ceil(level, x, y):
+    """4-level subtle dark Bayer 4x4 ceiling gradient (0=black .. 3=fine dark)."""
+    if level <= 0:
+        return 0
+    tones = (0.0, 0.10, 0.24, 0.42)
+    return _bayer_tone(tones[min(3, level)], x, y, spread=0.90)
+
+
+def texture_style_byte(slot_index, ramp):
+    """Pack hue ramp (bit 7) and texture slot index (0..15) for Option C
+    VQ codebook lookup."""
+    return (ramp << 7) | (slot_index & 0x0F)
+
+
+def _resample_wad_128x64(wadpath, names):
+    """Compose each WAD texture at native aspect, repeating narrower trim
+    textures (e.g. 32/64-wide) seamlessly to 128px wide, then box-resample to
+    128x64 RGB (16 horizontal phases x 8 vertical tile rows)."""
+    import wadlib
+    wad = wadlib.Wad(wadpath)
+    defs = wadlib.texture_defs(wad)
+    pnames = wadlib._patch_names(wad)
+    pal = wadlib.playpal(wad)
+    out = []
+    for name in names:
+        w, h, img = wadlib.compose_texture(wad, defs, pnames, name)
+        src = [[pal[img[x][y]] for x in range(w)] for y in range(h)]
+        if w < 128:
+            src = [[row[x % w] for x in range(128)] for row in src]
+        out.append(box_resample(src, 128, 64))
+    return out
+
+
+def _bilateral_smooth(norm, passes=2, sigma_r=0.16):
+    """Edge-preserving 3x3 bilateral smoothing (BX3D pre-smoothing): removes
+    photographic grain so VQ clusters cleanly while keeping Doom's panel seams,
+    rivets, and console bezels sharp."""
+    h, w = len(norm), len(norm[0])
+    cur = [row[:] for row in norm]
+    inv2s2 = 1.0 / (2.0 * sigma_r * sigma_r)
+    for _ in range(passes):
+        nxt = [[0.0] * w for _ in range(h)]
+        for y in range(h):
+            ym, yp = (y - 1) % h, (y + 1) % h
+            row_m, row_c, row_p = cur[ym], cur[y], cur[yp]
+            dst = nxt[y]
+            for x in range(w):
+                xm, xp = (x - 1) % w, (x + 1) % w
+                c = row_c[x]
+                acc = c * 2.0
+                wt = 2.0
+                for v in (row_m[xm], row_m[x], row_m[xp],
+                          row_c[xm],           row_c[xp],
+                          row_p[xm], row_p[x], row_p[xp]):
+                    diff = v - c
+                    w0 = math.exp(-(diff * diff) * inv2s2)
+                    acc += v * w0
+                    wt += w0
+                dst[x] = acc / wt
+        cur = nxt
+    return cur
+
+
+def _tile_desc16(buf):
+    """16-element 2x2 block sum descriptor (values 0..12) for fast VQ search."""
+    desc = []
+    for by in range(0, 64, 16):
+        for bx in range(0, 8, 2):
+            i = by + bx
+            desc.append(buf[i] + buf[i + 1] + buf[i + 8] + buf[i + 9])
+    return tuple(desc)
+
+
+TONE_TO_COLOR = (0, 3, 2, 1)
+# Endpoint index 0..7 -> wall pixel height 0..6, 8 so a=7 / b=7 touches the
+# full tile boundary seamlessly with zero 1-pixel crack across crossed rows.
+SLOPE_K_MAP = (0, 1, 2, 3, 4, 5, 6, 8)
+VQ_SLOPES = (-4, -2, -1, 0, 1, 2, 4)
+VQ_CHR_BASE = 11
+VQ_MAX_TILES = (60 - VQ_CHR_BASE) * BANK_TILES  # 49 banks = 12,544 tiles
+
+
+def option_a_banks(flat_bank=60, wad_maps_128x64=None):
+    """Prebake Option C (BX3D VQ Codebook + 7 perspective slopes + pre-smoothed
+    real WAD textures + seamless Bayer floor/ceiling edge blending):
+      Bank 0:       SLOPE_TOP_BANK (wall-to-black ceiling, 4 shades x 64 slopes)
+      Banks 1..8:   SLOPE_BOT_COOL_0..7 (exact floor-matched cool wall-to-floor)
+      Bank 9:       SLOPE_BOT_WARM (dark AO contact-shadow warm wall-to-floor)
+      Bank 10:      SLOPE_TOP_NEAR (cool wall-to-dithered-ceiling for near rows)
+      Banks 11..59: Up to 12,544 BX3D VQ codebook tiles covering all 16 WAD
+                    textures x 7 slopes (-4..+4) x 4 Bayer shades x 16 u x 8 v
+      Bank 60:      FLAT_BANK (legacy 0..148 + 10 smooth floor + 4 ceil tiles).
+    Returns (chr_bytes, used_tiles, flat_bank, cb_bytes_112k)."""
+    banks = [bytearray() for _ in range(flat_bank + 1)]
+
+    # --- Bank 0: sloped top silhouette (wall below, black ceiling above) ---
+    b0 = banks[0]
+    for d in range(4):
+        for a in range(8):
+            ka = SLOPE_K_MAP[a]
+            for b in range(8):
+                kb = SLOPE_K_MAP[b]
+                pix = [[0] * 8 for _ in range(8)]
+                for x in range(8):
+                    k = int(round(ka + (kb - ka) * (x + 0.5) / 8.0))
+                    edge_y = 8 - k
+                    for y in range(8):
+                        if y >= edge_y:
+                            if y == edge_y and 2 <= k < 8:
+                                pix[y][x] = 0 if d >= 2 else 3
+                            else:
+                                pix[y][x] = _bayer_wall(d, x, y)
+                b0.extend(encode_tile(pix))
+    assert len(b0) // TILE_BYTES == 256
+
+    # --- Banks 1..8: 8 exact floor-matched sloped bottom banks for cool walls ---
+    for fl_lvl in range(8):
+        bk = banks[1 + fl_lvl]
+        for d in range(4):
+            for a in range(8):
+                ka = SLOPE_K_MAP[a]
+                for b in range(8):
+                    kb = SLOPE_K_MAP[b]
+                    pix = [[0] * 8 for _ in range(8)]
+                    for x in range(8):
+                        k = int(round(ka + (kb - ka) * (x + 0.5) / 8.0))
+                        for y in range(8):
+                            if y < k:
+                                if y == k - 1 and 2 <= k < 8:
+                                    pix[y][x] = 0 if d >= 2 else 3
+                                else:
+                                    pix[y][x] = _bayer_wall(d, x, y)
+                            else:
+                                if y == k and k > 0 and fl_lvl >= 3:
+                                    pix[y][x] = _bayer_floor(max(0, fl_lvl - 2), x, y)
+                                else:
+                                    pix[y][x] = _bayer_floor(fl_lvl, x, y)
+                    bk.extend(encode_tile(pix))
+        assert len(bk) // TILE_BYTES == 256
+
+    # --- Bank 9: warm-wall sloped bottom silhouette (dark AO contact shadow) ---
+    b9 = banks[9]
+    for d in range(4):
+        for a in range(8):
+            ka = SLOPE_K_MAP[a]
+            for b in range(8):
+                kb = SLOPE_K_MAP[b]
+                pix = [[0] * 8 for _ in range(8)]
+                for x in range(8):
+                    k = int(round(ka + (kb - ka) * (x + 0.5) / 8.0))
+                    for y in range(8):
+                        if y < k:
+                            if y == k - 1 and 2 <= k < 8:
+                                pix[y][x] = 0 if d >= 2 else 3
+                            else:
+                                pix[y][x] = _bayer_wall(d, x, y)
+                        else:
+                            pix[y][x] = 0
+                b9.extend(encode_tile(pix))
+    assert len(b9) // TILE_BYTES == 256
+
+    # --- Bank 10: near cool-wall sloped top silhouette (blends into ceil lvl 2) ---
+    b10 = banks[10]
+    for d in range(4):
+        for a in range(8):
+            ka = SLOPE_K_MAP[a]
+            for b in range(8):
+                kb = SLOPE_K_MAP[b]
+                pix = [[0] * 8 for _ in range(8)]
+                for x in range(8):
+                    k = int(round(ka + (kb - ka) * (x + 0.5) / 8.0))
+                    edge_y = 8 - k
+                    for y in range(8):
+                        if y >= edge_y:
+                            if y == edge_y and 2 <= k < 8:
+                                pix[y][x] = 0 if d >= 2 else 3
+                            else:
+                                pix[y][x] = _bayer_wall(d, x, y)
+                        else:
+                            pix[y][x] = _bayer_ceil(2, x, y)
+                b10.extend(encode_tile(pix))
+    assert len(b10) // TILE_BYTES == 256
+
+    # --- Banks 11..59: Option C BX3D VQ Codebook (all 16 WAD textures x 5 slopes) ---
+    # Logical tiles: 16 tex x 5 slopes x 4 shades x 16 u-phases x 8 v-rows = 40,960
+    maps = list(wad_maps_128x64 or [])
+    while len(maps) < 16:
+        maps.append(maps[0] if maps else [[(128, 128, 128)] * 128 for _ in range(64)])
+
+    # Pre-smooth + gently sharpen each 128x64 texture once
+    smoothed = []
+    for ti in range(16):
+        rgb = maps[ti]
+        lums = sorted(_lum(p) for row in rgb for p in row)
+        n = len(lums)
+        lo = lums[max(0, n // 20)]
+        hi = lums[min(n - 1, (n * 19) // 20)]
+        span = max(24.0, hi - lo)
+        norm = [
+            [max(0.0, min(1.0, (_lum(p) - lo) / span)) for p in row]
+            for row in rgb
+        ]
+        sm = _bilateral_smooth(norm, passes=2, sigma_r=0.16)
+        sharp = [[0.0] * 128 for _ in range(64)]
+        for y in range(64):
+            ym, yp = (y - 1) & 63, (y + 1) & 63
+            for x in range(128):
+                xm, xp = (x - 1) & 127, (x + 1) & 127
+                avg = 0.25 * (sm[ym][x] + sm[yp][x] + sm[y][xm] + sm[y][xp])
+                v = sm[y][x] + 0.25 * (sm[y][x] - avg)
+                sharp[y][x] = 0.0 if v < 0.0 else (1.0 if v > 1.0 else v)
+        smoothed.append(sharp)
+
+    # Precompute shear row offsets for all 5 slopes x 8 pixels
+    shear_y = [
+        [int(round(dy_slope * (px - 3.5) / 8.0)) for px in range(8)]
+        for dy_slope in VQ_SLOPES
+    ]
+    bayer_off = [
+        [((BAYER4[py & 3][px & 3] + 0.5) / 16.0 - 0.5) * 0.80 for px in range(8)]
+        for py in range(8)
+    ]
+
+    # Generate all logical tone tiles in bank order (7 slopes = 57,344 tiles):
+    # cb_idx = s * 2 + (t >> 3), t_local = t & 7, entry = (d << 7) | (up << 3) | vr
+    nslopes = len(VQ_SLOPES)
+    logical = []  # flat list of bytes(64) tones (0..3)
+    for s_idx in range(nslopes):
+        sy_off = shear_y[s_idx]
+        for ti in range(16):
+            tex = smoothed[ti]
+            for d in range(4):
+                bias = WALL_TONE_BIAS[d]
+                gain = WALL_TONE_GAIN[d]
+                for up in range(16):
+                    x0 = up * 8
+                    for vr in range(8):
+                        y0 = vr * 8
+                        buf = bytearray(64)
+                        k = 0
+                        for py in range(8):
+                            bo = bayer_off[py]
+                            ybase = y0 + py
+                            for px in range(8):
+                                sy = (ybase - sy_off[px]) & 63
+                                t = bias + gain * tex[sy][x0 + px]
+                                q = int(t + 0.5 + bo[px])
+                                buf[k] = 0 if q <= 0 else (3 if q >= 3 else q)
+                                k += 1
+                        logical.append(bytes(buf))
+
+    counts = Counter(logical)
+    ranked = [tile for tile, _ in counts.most_common()]
+    exact_unique = len(ranked)
+    kept = ranked[:VQ_MAX_TILES]
+    tile_to_cid = {t: i for i, t in enumerate(kept)}
+
+    # Map rare tail tiles beyond VQ_MAX_TILES to nearest perceptual neighbor
+    tail_merged = 0
+    if exact_unique > VQ_MAX_TILES:
+        buckets = {}
+        kept_descs = []
+        for cid, tbuf in enumerate(kept):
+            desc = _tile_desc16(tbuf)
+            kept_descs.append(desc)
+            mb = sum(desc) // 4
+            buckets.setdefault(mb, []).append(cid)
+        for tbuf in ranked[VQ_MAX_TILES:]:
+            desc = _tile_desc16(tbuf)
+            mb = sum(desc) // 4
+            cands = []
+            for delta in (0, -1, 1, -2, 2, -3, 3):
+                cands.extend(buckets.get(mb + delta, ()))
+                if len(cands) >= 64 and abs(delta) >= 1:
+                    break
+            if not cands:
+                cands = range(len(kept))
+            best_cid = 0
+            best_err = 1 << 30
+            for cid in cands:
+                kd = kept_descs[cid]
+                err = 0
+                for j in range(16):
+                    diff = desc[j] - kd[j]
+                    err += diff * diff
+                    if err >= best_err:
+                        break
+                if err < best_err:
+                    best_err = err
+                    best_cid = cid
+            tile_to_cid[tbuf] = best_cid
+            tail_merged += 1
+
+    print(f"Option C VQ: {len(logical)} logical -> {exact_unique} exact -> "
+          f"{len(kept)}/{VQ_MAX_TILES} codebook tiles ({tail_merged} tail VQ-merged)")
+
+    # Encode kept codebook tiles densely into CHR banks 11..59 (zero slack!)
+    for cid, tbuf in enumerate(kept):
+        b_idx = VQ_CHR_BASE + (cid // BANK_TILES)
+        pix = [[TONE_TO_COLOR[tbuf[y * 8 + x]] for x in range(8)] for y in range(8)]
+        banks[b_idx].extend(encode_tile(pix))
+
+    # Build 14 x 8KB PRG codebook binary (112 KiB):
+    # Bank cb_idx = s * 2 + (t >> 3), each of 8 textures uses 1024B:
+    #   +0..511:   nt byte  (cid & 255)
+    #   +512..1023: chr_bank (11 + (cid >> 8))
+    cb_bin = bytearray(nslopes * 2 * 8192)
+    idx = 0
+    for s_idx in range(nslopes):
+        for ti in range(16):
+            cb_idx = s_idx * 2 + (ti >> 3)
+            base_off = cb_idx * 8192 + (ti & 7) * 1024
+            for entry in range(512):
+                cid = tile_to_cid[logical[idx]]
+                idx += 1
+                cb_bin[base_off + entry] = cid & 0xFF
+                cb_bin[base_off + 512 + entry] = VQ_CHR_BASE + (cid >> 8)
+
+    # --- Bank 60 (FLAT_BANK): legacy tiles 0..148 + 10 smooth floor + 4 ceil ---
+    fb = banks[flat_bank]
+    fb.extend(solid(1))          # tile 0
+    fb.extend(solid(2))          # tile 1
+    fb.extend(solid(3))          # tile 2: solid floor
+    fb.extend(checker(1, 2))     # tile 3: status bar
+    fb.extend(bytes(16))         # tile 4: blank -> backdrop (= ceiling)
+    for j in range(1, 8):        # tiles 5-11: top edges
+        fb.extend(encode_tile([[0] * 8] * (8 - j) + [[2] * 8] * j))
+    for j in range(1, 8):        # tiles 12-18: bottom edges
+        fb.extend(encode_tile([[2] * 8] * j + [[3] * 8] * (8 - j)))
+    for f in range(8):           # tiles 19-82: zero-row portal upper strips
+        for b in range(8):
+            fb.extend(encode_tile([
+                [2 if 8 - f <= y < 8 - b else 0] * 8 for y in range(8)
+            ]))
+    for f in range(8):           # tiles 83-146: zero-row lower-step strips
+        for b in range(8):
+            fb.extend(encode_tile([
+                [(0 if y < b else (2 if y < f else 3))] * 8
+                for y in range(8)
+            ]))
+    fb.extend(encode_tile([[2] * 8] + [[0] * 8] * 7))  # tile 147
+    fb.extend(encode_tile([[0] * 8] * 7 + [[2] * 8]))  # tile 148
+    # Tiles 149..158: 10 smooth Bayer 4x4 floor gradient tiles
+    for lvl in range(10):
+        pix = [[_bayer_floor(lvl, x, y) for x in range(8)] for y in range(8)]
+        fb.extend(encode_tile(pix))
+    # Tiles 159..162: 4 subtle dark Bayer 4x4 ceiling gradient tiles
+    for lvl in range(4):
+        pix = [[_bayer_ceil(lvl, x, y) for x in range(8)] for y in range(8)]
+        fb.extend(encode_tile(pix))
+    assert len(fb) // TILE_BYTES == 163
+
+    data = bytearray()
+    for b in banks:
+        data.extend(b.ljust(BANK_BYTES, b"\0"))
+    used = sum(len(b) // TILE_BYTES for b in banks)
+    return bytes(data), used, flat_bank, bytes(cb_bin)
+
+
+def build_light8_table():
+    """Smooth 6-band distance fog (0..5) indexed by rzh >> 7 (0..255).
+    Combined with sector light (0..3) and wall-angle bias (-1..+1) -> 0..7."""
+    tbl = []
+    for i in range(256):
+        rzh = i * 128 + 64
+        z = 524288 / rzh
+        if z < 55:
+            v = 0
+        elif z < 85:
+            v = 1
+        elif z < 125:
+            v = 2
+        elif z < 185:
+            v = 3
+        elif z < 280:
+            v = 4
+        else:
+            v = 5
+        tbl.append(v)
+    return tbl
 
 
 def slice_banks(strips, max_cls, fixed_flat=None):
@@ -996,14 +1437,21 @@ def slice_banks(strips, max_cls, fixed_flat=None):
 
 def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
                bg_palettes, hud=None, sec_pal=None, vhalf=None,
-               sprite_meta=None, title=None):
-    bases = [min(t, 15) * SLICES_PER_TEX for t in range(16)]
-    tables = [("slice_tile", slice_tile), ("slice_bank", slice_bank),
-              ("tex_base_lo", [b & 0xFF for b in bases]),
-              ("tex_base_hi", [b >> 8 for b in bases]),
-              ("tex_max_class", (max_cls + [0] * 16)[:16]),
-              ("tex_vperiod", (vperiod + [1] * 16)[:16]),
-              ("bg_palettes", bg_palettes)]
+               sprite_meta=None, title=None, tex_style=None, light8=None,
+               cb_bin_name=None):
+    option_a = tex_style is not None
+    if option_a:
+        tables = [("tex_style", (tex_style + [0] * 16)[:16]),
+                  ("light8_tbl", light8),
+                  ("bg_palettes", bg_palettes)]
+    else:
+        bases = [min(t, 15) * SLICES_PER_TEX for t in range(16)]
+        tables = [("slice_tile", slice_tile), ("slice_bank", slice_bank),
+                  ("tex_base_lo", [b & 0xFF for b in bases]),
+                  ("tex_base_hi", [b >> 8 for b in bases]),
+                  ("tex_max_class", (max_cls + [0] * 16)[:16]),
+                  ("tex_vperiod", (vperiod + [1] * 16)[:16]),
+                  ("bg_palettes", bg_palettes)]
     if hud:
         tables += [("hud_nt", hud[0]), ("hud_ex", hud[1]),
                     ("hud_palettes", HUD_PALETTES),
@@ -1011,9 +1459,12 @@ def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
                     ("hud_glyph_bottom", hud[3])]
     with open(path, "w") as f:
         f.write("; GENERATED by tools/tilegen.py — do not edit\n")
-        f.write(".export slice_tile, slice_bank, tex_base_lo, tex_base_hi\n")
-        f.write(".export tex_max_class, tex_vperiod\n")
-        f.write(".export vhalf_ptr_lo, vhalf_ptr_hi\n")
+        if option_a:
+            f.write(".export tex_style, light8_tbl\n")
+        else:
+            f.write(".export slice_tile, slice_bank, tex_base_lo, tex_base_hi\n")
+            f.write(".export tex_max_class, tex_vperiod\n")
+            f.write(".export vhalf_ptr_lo, vhalf_ptr_hi\n")
         f.write(".export bg_palettes\n")
         if hud:
             f.write(".export hud_nt, hud_ex, hud_palettes\n")
@@ -1049,25 +1500,26 @@ def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
         # Sector palettes and sparse half-row slice tables live in the roomy
         # map bank; LUT00 has only a few hundred bytes of headroom.
         f.write('.segment "LUT01"\n')
-        vhalf = vhalf or {}
-        labels = []
-        for idx in range(32):
-            key = (10 + idx // 16, idx & 15)
-            labels.append(f"vhalf_{key[0]}_{key[1]}" if key in vhalf else "0")
-        f.write("vhalf_ptr_lo:\n")
-        for i in range(0, 32, 16):
-            f.write("    .byte " + ", ".join(
-                ("0" if s == "0" else f"<{s}") for s in labels[i:i+16]) + "\n")
-        f.write("vhalf_ptr_hi:\n")
-        for i in range(0, 32, 16):
-            f.write("    .byte " + ", ".join(
-                ("0" if s == "0" else f">{s}") for s in labels[i:i+16]) + "\n")
-        for (ci, ti), entries in sorted(vhalf.items()):
-            f.write(f"vhalf_{ci}_{ti}:\n")
-            vals = [value for tile, bank in entries for value in (tile, bank)]
-            for i in range(0, len(vals), 16):
+        if not option_a:
+            vhalf = vhalf or {}
+            labels = []
+            for idx in range(32):
+                key = (10 + idx // 16, idx & 15)
+                labels.append(f"vhalf_{key[0]}_{key[1]}" if key in vhalf else "0")
+            f.write("vhalf_ptr_lo:\n")
+            for i in range(0, 32, 16):
                 f.write("    .byte " + ", ".join(
-                    f"${v:02X}" for v in vals[i:i+16]) + "\n")
+                    ("0" if s == "0" else f"<{s}") for s in labels[i:i+16]) + "\n")
+            f.write("vhalf_ptr_hi:\n")
+            for i in range(0, 32, 16):
+                f.write("    .byte " + ", ".join(
+                    ("0" if s == "0" else f">{s}") for s in labels[i:i+16]) + "\n")
+            for (ci, ti), entries in sorted(vhalf.items()):
+                f.write(f"vhalf_{ci}_{ti}:\n")
+                vals = [value for tile, bank in entries for value in (tile, bank)]
+                for i in range(0, len(vals), 16):
+                    f.write("    .byte " + ", ".join(
+                        f"${v:02X}" for v in vals[i:i+16]) + "\n")
         if sprite_meta:
             for name in ("sprite_palettes", "world_kind_meta_base",
                          "world_kind_frame_mask", "world_kind_world_h",
@@ -1112,6 +1564,10 @@ def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
                 for i in range(0, len(vals), 16):
                     f.write("    .byte " + ", ".join(
                         f"${v:02X}" for v in vals[i:i+16]) + "\n")
+        if cb_bin_name:
+            for bi in range(len(VQ_SLOPES) * 2):
+                f.write(f'.segment "CB{bi:02d}"\n')
+                f.write(f'    .incbin "{cb_bin_name}", {bi * 8192}, 8192\n')
 
 
 HUD_ROWS = 5              # status bar: tile rows 20-24 = 40 px, 32 cols
@@ -1407,13 +1863,24 @@ def main():
     ramp_bases = [ramp_base(bins_a), ramp_base(bins_b)]
     bg_palettes = derive_palettes(ramp_bases)
 
+    tex_style = None
+    light8 = None
+    cb_bin = None
+    cb_bin_name = None
     if args.wad:
         strips = texture_strips_wad(rgb_maps, thresholds, ramp_bases, ramp_of)
+        tex_style = [texture_style_byte(i, ramp_of[i])
+                     for i in range(len(names))]
+        light8 = build_light8_table()
+        wad_128x64 = _resample_wad_128x64(args.wad, names)
+        data, used, flat_bank, cb_bin = option_a_banks(
+            60, wad_maps_128x64=wad_128x64)
+        st, sb, vhalf = [], [], {}
     else:
         strips = texture_strips_indexed(index_maps, ramp_of)
         max_cls = [len(CLASSES) - 1] * len(strips)
-    data, st, sb, used, flat_bank, vhalf = slice_banks(
-        strips, max_cls, fixed_flat=60 if args.wad else None)
+        data, st, sb, used, flat_bank, vhalf = slice_banks(
+            strips, max_cls, fixed_flat=None)
     # FLAT_BANK is a build-time constant in src/globals.inc — keep them locked
     assert flat_bank <= expected_flat, f"flat bank {flat_bank} > {expected_flat}"
     if flat_bank < expected_flat:   # pad so flats land exactly at expected_flat
@@ -1516,9 +1983,15 @@ def main():
         title = (title_nt, title_ex, title_palettes)
         print(f"title: {source_size[0]}x{source_size[1]}, {title_tiles} unique tiles, "
               f"{len(title_chr) // BANK_BYTES} CHR banks at {TITLE_CHR_BASE_BANK}")
-    write_luts(args.luts or "assets/build/luts.s", st, sb, len(strips),
+    luts_path = args.luts or "assets/build/luts.s"
+    if cb_bin is not None:
+        cb_bin_path = os.path.splitext(luts_path)[0] + "-cb.bin"
+        with open(cb_bin_path, "wb") as f:
+            f.write(cb_bin)
+        cb_bin_name = os.path.basename(cb_bin_path)
+    write_luts(luts_path, st, sb, len(strips),
                max_cls, vperiod, bg_palettes, hud, sec_pal, vhalf, sprite_meta,
-               title)
+               title, tex_style=tex_style, light8=light8, cb_bin_name=cb_bin_name)
     with open(args.out, "wb") as f:
         f.write(data)
     print(f"wrote {args.out}: {len(data)} bytes, {used} tiles, "

@@ -44,7 +44,9 @@ emu.addEventCallback(function()
 
   elseif state == "pickup_move" then
     local x = emu.read(0x30, MT) + 256 * emu.read(0x31, MT)
-    if x >= 0x6500 then
+    -- Stimpack sits at x=0x6400 inside sector 82 (solid east wall at 0x64CD,
+    -- so PLAYER_RADIUS=103 stops eastward movement cleanly at x=0x6440).
+    if x >= 0x6440 then
       state = "pickup_verify"
       stateAt = frames
     elseif frames - stateAt > 180 then

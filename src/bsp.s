@@ -14,8 +14,11 @@
 .endif
 
 .import mul16s, do_seg, atan2_pg, angcol_tbl
+.import ge_mask0, ge_mask1, ge_mask2, ge_mask3
+.import le_mask0, le_mask1, le_mask2, le_mask3
 .ifdef FULL_E1M1
 .import map_segs0, map_segs1, map_nodes, SEG_BANK_SPLIT
+.export load_seg_rest
 .else
 .import map_segs, map_nodes
 .endif
@@ -23,6 +26,7 @@
 .import ss_bx1, ss_by1, ss_bx2, ss_by2
 .import MAP_ROOT_NODE, REJECT_ROWB, reject_tbl
 .export render_bsp, find_sector, find_subsector, load_seg, ceil_clip, floor_clip
+.export range_open
 
 .segment "BSS"
 ceil_clip:  .res 32
@@ -36,6 +40,7 @@ wall_record: .res 12
 
 ; ---------------------------------------------------------------------------
 ; bsp_node_ptr: tptr = &map_nodes[bsp_node]  (16-byte records)
+; Must not touch $8000 (LUT00) because door.s calls find_subsector from DOORCODE.
 ; ---------------------------------------------------------------------------
 bsp_node_ptr:
 .ifdef FULL_E1M1
@@ -43,20 +48,49 @@ bsp_node_ptr:
     sta MMC5_PRG_A000
 .endif
     lda bsp_node
-    sta tptr
-    lda #0
+    lsr
+    lsr
+    lsr
+    lsr
     sta tptr+1
-    .repeat 4
-    asl tptr
-    rol tptr+1
-    .endrepeat
-    lda tptr
+    lda bsp_node
+    asl
+    asl
+    asl
+    asl
     clc
     adc #<map_nodes
     sta tptr
     lda tptr+1
     adc #>map_nodes
     sta tptr+1
+    rts
+
+; ---------------------------------------------------------------------------
+; range_open: X = left col (0..31), Y = right col (0..31, inclusive).
+; Returns C clear if ANY column in [X..Y] is still open, C set if all solid.
+; ---------------------------------------------------------------------------
+range_open:
+    lda ge_mask0,x
+    and le_mask0,y
+    and open_mask+0
+    bne @is_open
+    lda ge_mask1,x
+    and le_mask1,y
+    and open_mask+1
+    bne @is_open
+    lda ge_mask2,x
+    and le_mask2,y
+    and open_mask+2
+    bne @is_open
+    lda ge_mask3,x
+    and le_mask3,y
+    and open_mask+3
+    bne @is_open
+    sec
+    rts
+@is_open:
+    clc
     rts
 
 ; ---------------------------------------------------------------------------
@@ -67,6 +101,7 @@ bsp_node_ptr:
 ; products total, no mul16s. Corners are expanded 1 page outward (bbox max
 ; edges are floor-truncated by the converter) so every error is outward.
 ; Keeps (C clear) when the camera is inside or within 4 pages of the box.
+; Precomputed BBOX_REG_CULL[region] rejects entire behind-camera regions in 6 cyc.
 ; ---------------------------------------------------------------------------
 bbox_cull:
     ; camera region: cx/cy in 0..2 per axis -> region = cy*3 + cx
@@ -105,16 +140,38 @@ bbox_cull:
     clc                 ; camera inside the box: never cull
     rts
 :   tax                 ; X = region 0..8 (4 excluded)
-    ; left silhouette corner -> angle
+    lda BBOX_REG_CULL,x
+    beq :+
+    sec                 ; entire region strictly outside FOV -> instant cull!
+    rts
+:   ; left silhouette corner -> angle (inline expand: 0->min-1, 1->max+1)
     lda bbc_xl,x
-    jsr @pickx
+    beq @xl0
+    lda bb_x2
+    clc
+    adc #1
     sec
     sbc px+1
+    jmp @xl_done
+@xl0:
+    lda bb_x1
+    clc                 ; C=0 -> bb_x1 - px+1 - 1
+    sbc px+1
+@xl_done:
     sta mtmp+2
     lda bbc_yl,x
-    jsr @picky
+    beq @yl0
+    lda bb_y2
+    clc
+    adc #1
     sec
     sbc py+1
+    jmp @yl_done
+@yl0:
+    lda bb_y1
+    clc
+    sbc py+1
+@yl_done:
     sta mtmp+3
     stx rt_acc          ; atan2_pg clobbers X
     jsr atan2_pg
@@ -124,14 +181,32 @@ bbox_cull:
     ldx rt_acc
     ; right silhouette corner -> angle
     lda bbc_xr,x
-    jsr @pickx
+    beq @xr0
+    lda bb_x2
+    clc
+    adc #1
     sec
     sbc px+1
+    jmp @xr_done
+@xr0:
+    lda bb_x1
+    clc
+    sbc px+1
+@xr_done:
     sta mtmp+2
     lda bbc_yr,x
-    jsr @picky
+    beq @yr0
+    lda bb_y2
+    clc
+    adc #1
     sec
     sbc py+1
+    jmp @yr_done
+@yr0:
+    lda bb_y1
+    clc
+    sbc py+1
+@yr_done:
     sta mtmp+3
     jsr atan2_pg
     bcs @keep
@@ -198,38 +273,11 @@ bbox_cull:
     sbc #2
     bcs :+
     lda #0
-:   tay
-@occ:
-    lda ceil_clip,y
-    cmp floor_clip,y
-    bcc @keep           ; open column inside the box's range
-    cpy pf_r
-    iny
-    bcc @occ
-    sec                 ; box fully behind solid columns
-    rts
+:   tax
+    ldy pf_r
+    jmp range_open      ; C clear = open (keep), C set = all solid (cull)
 @keep:
     clc
-    rts
-@pickx:                 ; A = selector: 0 -> x1-1, 1 -> x2+1 (expand outward)
-    bne :+
-    lda bb_x1
-    sec
-    sbc #1
-    rts
-:   lda bb_x2
-    clc
-    adc #1
-    rts
-@picky:
-    bne :+
-    lda bb_y1
-    sec
-    sbc #1
-    rts
-:   lda bb_y2
-    clc
-    adc #1
     rts
 
 ; silhouette corner selectors per camera region (region 4 = inside, unused)
@@ -244,7 +292,66 @@ bbc_yr: .byte 0, 0, 1, 0, 0, 1, 0, 1, 1
 ; ---------------------------------------------------------------------------
 node_side:
     inc nodes_visited
-    ; dx = camera - partition origin
+    ; Most Doom BSP partitions are axis-aligned. Check pdx/pdy == 0 BEFORE
+    ; subtracting unused coordinates so axis-aligned nodes do only one 16-bit sub.
+    ldy #4
+    lda (tptr),y
+    iny
+    ora (tptr),y
+    beq @vertical
+    ldy #6
+    lda (tptr),y
+    iny
+    ora (tptr),y
+    beq @horizontal
+    bne @diagonal
+@vertical:
+    ldy #6              ; malformed zero-length partition still has cross=0
+    lda (tptr),y
+    iny
+    ora (tptr),y
+    beq @side0
+    ldy #0
+    lda px
+    sec
+    sbc (tptr),y
+    sta rt_dx
+    iny
+    lda px+1
+    sbc (tptr),y
+    sta rt_dx+1
+    ora rt_dx
+    beq @side0
+    ldy #7
+    lda rt_dx+1
+    eor (tptr),y
+    bmi @side1
+    bpl @side0
+@horizontal:
+    ldy #2
+    lda py
+    sec
+    sbc (tptr),y
+    sta rt_dy
+    iny
+    lda py+1
+    sbc (tptr),y
+    sta rt_dy+1
+    ora rt_dy
+    beq @side0
+    ldy #5
+    lda rt_dy+1
+    eor (tptr),y
+    bmi @side0           ; negative product -> positive negated cross
+    bpl @side1
+@side0:
+    ldy #8
+    rts
+@side1:
+    ldy #10
+    rts
+@diagonal:
+    ; Diagonal partition: compute both dx and dy
     ldy #0
     lda px
     sec
@@ -263,20 +370,6 @@ node_side:
     lda py+1
     sbc (tptr),y
     sta rt_dy+1
-    ; Most Doom BSP partitions are axis-aligned.  Their cross-product sign
-    ; needs no multiplication: cross = dx*pdy for vertical partitions and
-    ; cross = -(dy*pdx) for horizontal partitions.  Explicit zero tests keep
-    ; the existing cross==0 -> side 0 rule.
-    ldy #4
-    lda (tptr),y
-    iny
-    ora (tptr),y
-    beq @vertical
-    ldy #6
-    lda (tptr),y
-    iny
-    ora (tptr),y
-    beq @horizontal
     ; dx * pdy
     ldy #6
     lda (tptr),y
@@ -323,35 +416,7 @@ node_side:
     txa
     sbc mul_r+3
     bpl @side0
-@side1:
-    ldy #10
-    rts
-@vertical:
-    ldy #6              ; malformed zero-length partition still has cross=0
-    lda (tptr),y
-    iny
-    ora (tptr),y
-    beq @side0
-    lda rt_dx
-    ora rt_dx+1
-    beq @side0
-    ldy #7
-    lda rt_dx+1
-    eor (tptr),y
     bmi @side1
-    bpl @side0
-@horizontal:
-    lda rt_dy
-    ora rt_dy+1
-    beq @side0
-    ldy #5
-    lda rt_dy+1
-    eor (tptr),y
-    bmi @side0           ; negative product -> positive negated cross
-    bpl @side1
-@side0:
-    ldy #8
-    rts
 
 ; ---------------------------------------------------------------------------
 render_bsp:
@@ -371,6 +436,11 @@ render_bsp:
     sta solid_cnt
     sta bsp_sp
     sta bsp_leaf
+    lda #$FF
+    sta open_mask+0
+    sta open_mask+1
+    sta open_mask+2
+    sta open_mask+3
     lda #<MAP_ROOT_NODE
     sta bsp_node
 @walk:
@@ -492,15 +562,159 @@ draw_subsector:         ; X = subsector index
     sta ss_idx_hi
     lda ss_count,x
     sta ss_n
+.ifdef FULL_E1M1
+    ; Compute seg ROM pointer & bank ONCE for the subsector, then stream +12
+    ; per seg and copy only the 4 vertex bytes before do_seg's angle gate.
+    jsr init_seg_stream
 @sl:
-    jsr load_seg
+    lda seg_rom_bank
+    sta MMC5_PRG_A000
+    ldy #0
+    lda (seg_rom_ptr),y
+    sta wall_record+0
+    ldy #2
+    lda (seg_rom_ptr),y
+    sta wall_record+2
+    ldy #10
+    lda (seg_rom_ptr),y
+    sta wall_record+10
+    iny
+    lda (seg_rom_ptr),y
+    sta wall_record+11
+    lda #MAP_COMMON_BANK
+    sta MMC5_PRG_A000
     jsr do_seg
+    dec ss_n
+    beq @ss_done
     inc ss_idx
     bne :+
     inc ss_idx_hi
-:   dec ss_n
-    bne @sl
+:   lda ss_idx_hi
+    cmp #>SEG_BANK_SPLIT
+    bne @adv_seg
+    lda ss_idx
+    cmp #<SEG_BANK_SPLIT
+    bne @adv_seg
+    lda #MAP_SEG1_BANK
+    sta seg_rom_bank
+    lda #1
+    sta FULL_SEG1_SEEN
+    lda #0
+    sta seg_rom_ptr
+    lda #$A0
+    sta seg_rom_ptr+1
+    jmp @sl
+@adv_seg:
+    lda seg_rom_ptr
+    clc
+    adc #12
+    sta seg_rom_ptr
+    bcc @sl
+    inc seg_rom_ptr+1
+    jmp @sl
+@ss_done:
     rts
+
+init_seg_stream:
+    lda ss_idx
+    sta seg_rom_ptr
+    lda ss_idx_hi
+    sta seg_rom_ptr+1
+    cmp #>SEG_BANK_SPLIT
+    bcc @sb0
+    bne @sb1
+    lda ss_idx
+    cmp #<SEG_BANK_SPLIT
+    bcc @sb0
+@sb1:
+    lda #1
+    sta FULL_SEG1_SEEN
+    lda seg_rom_ptr
+    sec
+    sbc #<SEG_BANK_SPLIT
+    sta seg_rom_ptr
+    lda seg_rom_ptr+1
+    sbc #>SEG_BANK_SPLIT
+    sta seg_rom_ptr+1
+    lda #MAP_SEG1_BANK
+    bne @sb_ok
+@sb0:
+    lda #MAP_SEG0_BANK
+@sb_ok:
+    sta seg_rom_bank
+    asl seg_rom_ptr
+    rol seg_rom_ptr+1
+    asl seg_rom_ptr
+    rol seg_rom_ptr+1
+    lda seg_rom_ptr
+    sta rt_acc
+    lda seg_rom_ptr+1
+    sta rt_acc+1
+    asl seg_rom_ptr
+    rol seg_rom_ptr+1
+    lda seg_rom_ptr
+    clc
+    adc rt_acc
+    sta seg_rom_ptr
+    lda seg_rom_ptr+1
+    adc rt_acc+1
+    clc
+    adc #$A0
+    sta seg_rom_ptr+1
+    lda #<wall_record
+    sta wall_ptr
+    lda #>wall_record
+    sta wall_ptr+1
+    rts
+
+; Copy remaining 8 bytes (1, 3, 4..9) of the current seg record into wall_record
+; once a seg survives the angle gate, backface cull, and near-plane check.
+load_seg_rest:
+    lda seg_rom_bank
+    sta MMC5_PRG_A000
+    ldy #1
+    lda (seg_rom_ptr),y
+    sta wall_record+1
+    ldy #3
+    lda (seg_rom_ptr),y
+    sta wall_record+3
+    iny
+    lda (seg_rom_ptr),y
+    sta wall_record+4
+    iny
+    lda (seg_rom_ptr),y
+    sta wall_record+5
+    iny
+    lda (seg_rom_ptr),y
+    sta wall_record+6
+    iny
+    lda (seg_rom_ptr),y
+    sta wall_record+7
+    iny
+    lda (seg_rom_ptr),y
+    sta wall_record+8
+    iny
+    lda (seg_rom_ptr),y
+    sta wall_record+9
+    lda #MAP_COMMON_BANK
+    sta MMC5_PRG_A000
+    rts
+.else
+    jsr load_seg
+@sl:
+    jsr do_seg
+    dec ss_n
+    beq @ss_done
+    lda wall_ptr
+    clc
+    adc #10
+    sta wall_ptr
+    bcc @sl
+    inc wall_ptr+1
+    jmp @sl
+@ss_done:
+    rts
+.endif
 
 load_seg:
 .ifdef FULL_E1M1

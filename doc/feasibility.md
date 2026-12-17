@@ -10,14 +10,15 @@ representation. Geometry, visibility, and world state retain Doom's structure;
 screen columns, wall scales, texture phases, lighting, and color use bounded
 representations suited to deterministic frame and storage budgets.
 
-MMC5 is the chosen mapper because it combines the four capabilities that
+MMC5 is the chosen mapper because it combines the five capabilities that
 support this model. Extended attributes select a CHR bank and palette for each
 background cell, turning a tilemap entry into a compact reference to a large
 pre-rendered wall vocabulary. The scanline counter creates stable view, status,
 and transfer regions. The hardware multiplier supports projection and transform
-arithmetic at scene scale. Banked PRG and CHR spaces hold the map, generated
-slices, sprites, audio, and specialized code while fixed banks keep interrupt
-and hot paths resident.
+arithmetic at scene scale. Two additional pulse channels expand the musical
+arrangement and preserve more of the source track's polyphony. Banked PRG and
+CHR spaces hold the map, generated slices, sprites, audio, and specialized code
+while fixed banks keep interrupt and hot paths resident.
 
 Wall appearances are generated as CHR slices. Runtime rendering writes tile
 and ExAttr indices into a double-buffered compose surface, then publishes that
@@ -52,6 +53,7 @@ and generated assets inside the measured budgets.
 | Decision | Purpose |
 |---|---|
 | MMC5 extended attributes | Per-cell CHR bank and palette selection across a large wall atlas |
+| MMC5 pulse channels | Four-voice guitar arrangement with dedicated triangle bass |
 | Pre-rendered wall slices | Bounded runtime work expressed as tile and attribute writes |
 | BSP front-to-back traversal | Early visibility ordering and solid-column closure |
 | Angle and bbox gates | Geometry rejection before transform and projection work |
