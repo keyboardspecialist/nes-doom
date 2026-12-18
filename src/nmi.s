@@ -17,6 +17,7 @@
 .ifdef E1M1
 .import sec_pal, hud_glyph_top, hud_glyph_bottom
 .import weapon_chr_page_lo, weapon_chr_page_hi
+.import shotgun_chr_page_lo, shotgun_chr_page_hi
 .import audio_tick
 .import update_face, upload_face
 .endif
@@ -177,10 +178,15 @@ read_input:
     lda joy1_prev
     eor #$FF
     and joy1
+    pha
     and #$02            ; B is edge-triggered Use
     ora joy_latched
     sta joy_latched
-    lda joy1
+    pla
+    and #$04            ; Select is edge-triggered Weapon Switch
+    beq :+
+    sta WEAPON_SWITCH_REQ
+:   lda joy1
     and #$F0
     ora joy_latched
     sta joy_latched
@@ -189,30 +195,49 @@ read_input:
 .ifdef E1M1
 
 select_weapon_chr:
+    ; Match CHR pages to the weapon actually stamped in the live oam_dma_set!
+    lda oam_dma_set
+    sec
+    sbc #>OAMA
+    lsr
+    lsr
+    tax
+    lda OAM_WEAPON_LOADED,x
     ldx WEAPON_FRAME
+    cmp #0
+    bne @sg_chr
     lda weapon_chr_page_hi,x
     sta MMC5_CHR_HI
     lda weapon_chr_page_lo,x
+    jmp @chr_apply
+@sg_chr:
+    lda shotgun_chr_page_hi,x
+    sta MMC5_CHR_HI
+    lda shotgun_chr_page_lo,x
+@chr_apply:
     sta MMC5_CHR_SPR0+WEAPON_SPRITE_PAGE_FIRST
-    clc
-    adc #1
-    sta MMC5_CHR_SPR0+WEAPON_SPRITE_PAGE_FIRST+1
     lda #0
     sta MMC5_CHR_HI
     rts
 
-; Four-state pistol sequence: flash B, recoil C, recovery B, idle A.
+; Four-state weapon sequence: flash, recoil, recovery, idle.
+; Select toggles Pistol <-> Shotgun when Shotgun is owned and idle.
 update_weapon:
     lda WEAPON_TIMER
     beq @ready
     dec WEAPON_TIMER
-    bne @done
-    lda WEAPON_FRAME
+    beq :+
+    rts
+:   lda WEAPON_FRAME
     cmp #1
     bne :+
     lda #2
     sta WEAPON_FRAME
     lda #4
+    ldx PL_CUR_WEAPON
+    beq @set_wt
+    lda #7                  ; shotgun pump-up cadence
+@set_wt:
     sta WEAPON_TIMER
     rts
 :   cmp #2
@@ -220,13 +245,26 @@ update_weapon:
     lda #3
     sta WEAPON_FRAME
     lda #4
-    sta WEAPON_TIMER
-    rts
+    ldx PL_CUR_WEAPON
+    beq @set_wt
+    lda #7                  ; shotgun pump-cock cadence
+    bne @set_wt
 :   lda #0
     sta WEAPON_FRAME
 @ready:
     lda WEAPON_FRAME
     bne @done
+    lda WEAPON_SWITCH_REQ
+    beq @chk_fire
+    lda #0
+    sta WEAPON_SWITCH_REQ
+    lda PL_WEAPONS_OWNED
+    and #$02
+    beq @chk_fire
+    lda PL_CUR_WEAPON
+    eor #1
+    sta PL_CUR_WEAPON
+@chk_fire:
     lda joy1
     and #$01            ; A fires; held A repeats after recovery
     beq @done
@@ -238,9 +276,19 @@ update_weapon:
 :
     dec PL_AMMO
     inc SHOT_COUNT
+    lda PL_CUR_WEAPON
+    sta SHOT_WEAPON_USED
     lda #1
     sta HUD_DIRTY
     sta WEAPON_FRAME
+    ldx PL_CUR_WEAPON
+    beq @fire_pistol
+    lda #6                  ; shotgun muzzle-flash hold
+    sta WEAPON_TIMER
+    lda #2                  ; 2 = heavy shotgun boom SFX
+    sta PISTOL_SOUND_PENDING
+    rts
+@fire_pistol:
     lda #5
     sta WEAPON_TIMER
     lda #1

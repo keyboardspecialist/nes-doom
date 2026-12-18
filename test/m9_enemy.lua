@@ -10,19 +10,22 @@ local deathAt = nil
 local deathX, deathY = nil, nil
 
 local THING_HEALTH = 0x6A2D
-local THING_DEATH_AT = 0x6A6D
+local THING_ACTIVE = 0x7760
+local THING_DEATH_AT = 0x7780
 local WEAPON_FRAME = 0x6A29
 local WEAPON_TIMER = 0x6A2A
-local MONSTER_X_LO = 0x6AC2
-local MONSTER_X_HI = 0x6ACA
-local MONSTER_Y_LO = 0x6AD2
-local MONSTER_Y_HI = 0x6ADA
-local MONSTER_LAST_ATTACK = 0x6AF2
+local MONSTER_X_LO = 0x7960
+local MONSTER_X_HI = 0x7980
+local MONSTER_Y_LO = 0x79A0
+local MONSTER_Y_HI = 0x79C0
+local MONSTER_SS = 0x79E0
+local MONSTER_LAST_MOVE = 0x6AC2
+local MONSTER_LAST_ATTACK = 0x07E0
 local ZOMBIE_KILLS = 0x6AFB
 local ENEMY_ATTACKS = 0x6AFC
 local ENEMY_HITS = 0x6AFD
-local TARGET = 20
-local SLOT = 0
+local TARGET = 40
+local SLOT = 8
 
 local function fail(msg)
   print("M9 FAIL: " .. msg)
@@ -30,7 +33,7 @@ local function fail(msg)
 end
 
 local function read16(address)
-  return emu.read(address, MT) + 256 * emu.read(address + 8, MT)
+  return emu.read(address, MT) + 256 * emu.read(address + 32, MT)
 end
 
 local function write16(address, value)
@@ -39,7 +42,7 @@ local function write16(address, value)
 end
 
 local function active(index)
-  local value = emu.read(0x6A08 + math.floor(index / 8), MT)
+  local value = emu.read(THING_ACTIVE + math.floor(index / 8), MT)
   return math.floor(value / (2 ^ (index % 8))) % 2 == 1
 end
 
@@ -73,15 +76,20 @@ emu.addEventCallback(function()
   if frames > 800 then return fail("timed out in " .. state) end
 
   if state == "boot" and frames == 80 then
-    for _, thing in ipairs({20, 21, 29, 30, 44, 46}) do
+    for _, thing in ipairs({40, 41, 53, 76}) do
       if emu.read(THING_HEALTH + thing, MT) ~= 20 then
         return fail("zombieman health was not initialized")
       end
     end
-    for _, thing in ipairs({21, 29, 30, 44, 46}) do
+    for _, thing in ipairs({59, 84}) do
+      if emu.read(THING_HEALTH + thing, MT) ~= 60 then
+        return fail("imp health was not initialized to 60")
+      end
+    end
+    for _, thing in ipairs({41, 53, 59, 76, 84}) do
       emu.write(THING_HEALTH + thing, 0, MT)
     end
-    if read16(MONSTER_X_LO) == 0 or read16(MONSTER_Y_LO) == 0 then
+    if read16(MONSTER_X_LO + SLOT) == 0 or read16(MONSTER_Y_LO + SLOT) == 0 then
       return fail("mutable zombieman coordinates were not initialized")
     end
     -- Stand west of a zombieman with the intervening test door passable.
@@ -103,7 +111,7 @@ emu.addEventCallback(function()
 
   elseif state == "approach" then
     if frames - stateAt > 12 then
-      emu.write(0x6AEA + SLOT, emu.read(0x00, MT), MT)
+      emu.write(MONSTER_LAST_MOVE + SLOT, emu.read(0x00, MT), MT)
     end
     if frames - stateAt >= 40 then
       state = "wait_damage"
@@ -111,7 +119,7 @@ emu.addEventCallback(function()
     end
 
   elseif state == "wait_damage" then
-    emu.write(0x6AEA + SLOT, emu.read(0x00, MT), MT)
+    emu.write(MONSTER_LAST_MOVE + SLOT, emu.read(0x00, MT), MT)
     if emu.read(ENEMY_HITS, MT) == 0 then return end
     if emu.read(ENEMY_ATTACKS, MT) == 0 or enemySounds == 0 then
       return fail("enemy attack had no report")
@@ -127,7 +135,7 @@ emu.addEventCallback(function()
     emu.write(MONSTER_X_HI + SLOT, 0x63, MT)
     emu.write(MONSTER_Y_LO + SLOT, 0x00, MT)
     emu.write(MONSTER_Y_HI + SLOT, 0x24, MT)
-    emu.write(0x6AE2 + SLOT, 170, MT)
+    emu.write(MONSTER_SS + SLOT, 170, MT)
     state = "ready_fire"
     stateAt = frames
 
@@ -150,7 +158,7 @@ emu.addEventCallback(function()
     elseif frames - stateAt > 100 then
       return fail(string.format("pistol did not kill centered zombieman health=%d target=%d hits=%d ss=%d",
         emu.read(THING_HEALTH + TARGET, MT), emu.read(0x6AAF, MT),
-        emu.read(0x6AB2, MT), emu.read(0x6AE2 + SLOT, MT)))
+        emu.read(0x6AB2, MT), emu.read(MONSTER_SS + SLOT, MT)))
     end
 
   elseif state == "dying" then

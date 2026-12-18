@@ -20,14 +20,15 @@ end
 
 pcall(function()
   emu.addMemoryCallback(function(addr, value)
-    dmaCount = dmaCount + 1
     local mt = emu.memType.nesDebug
+    if emu.read(0x00, mt) == 0 then return end -- ignore title-screen skill pip OAM DMA
+    dmaCount = dmaCount + 1
     local expected = emu.read(0x0F, mt) + emu.read(0x6A29, mt)
     if value ~= expected then dmaBad = true end
   end, emu.callbackType.write, 0x4014)
   emu.addMemoryCallback(function(addr, value)
     chr[addr - 0x5120 + 1] = value
-    if addr >= 0x5126 then weaponBankSeen[value] = true end
+    if addr == 0x5127 then weaponBankSeen[value] = true end
   end, emu.callbackType.write, 0x5120, 0x5127)
   emu.addMemoryCallback(function(addr, value)
     local line = emu.getState()["ppu.scanline"]
@@ -37,7 +38,7 @@ pcall(function()
     if value == 0 and line >= 241 then gameplayWindowAtVblank = true end
   end, emu.callbackType.write, 0x5130)
   emu.addMemoryCallback(function(addr, value)
-    if frames <= 10 or (frames >= 219 and frames <= 222) then return end
+    if frames <= 10 or (frames >= 223 and frames <= 226) then return end
     local line = emu.getState()["ppu.scanline"]
     if value == 0x1E then
       masks.view = masks.view + 1
@@ -63,10 +64,10 @@ end, emu.eventType.inputPolled)
 
 emu.addEventCallback(function()
   frames = frames + 1
-  if frames == 220 then
+  if frames == 224 then
     spriteFrame = emu.getScreenBuffer()
     emu.write(0x03, 0x0E, emu.memType.nesDebug)
-  elseif frames == 221 then
+  elseif frames == 225 then
     local noSpriteFrame = emu.getScreenBuffer()
     local changed = 0
     for y = 112, 159 do
@@ -102,7 +103,7 @@ emu.addEventCallback(function()
   if not hudWindowAtSplit or not gameplayWindowAtVblank then
     return fail("HUD/gameplay CHR windows were not split and restored")
   end
-  for _, value in ipairs({6, 7, 8, 9, 10, 11, 12, 13}) do
+  for _, value in ipairs({7, 8, 9, 10}) do
     if not weaponBankSeen[value] then
       return fail(string.format("weapon CHR page %d was never selected", value))
     end

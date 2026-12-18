@@ -290,11 +290,19 @@ WORLD_SPRITES = [
                      (8, 16, 16), (8, 16, 16))),
 ]
 WORLD_CLASS_HEIGHTS = (8, 16, 32)
-WORLD_PATTERN_CAP = 192
-WEAPON_PATTERN_BASE = 192
-WEAPON_PATTERN_CAP = 64
+WORLD_PATTERN_CAP = 224
+WEAPON_PATTERN_BASE = 224
+WEAPON_PATTERN_CAP = 32
 SPRITE_CHR_BASE_PAGE = 256
-WEAPON_CHR_BASE_PAGE = SPRITE_CHR_BASE_PAGE + 6
+WEAPON_CHR_BASE_PAGE = SPRITE_CHR_BASE_PAGE + 7
+SHOTGUN_CHR_BASE_PAGE = WEAPON_CHR_BASE_PAGE + 4
+PROP_SPRITES = [
+    (["COLUA0"], 3, (1, 2, 3), (8, 16, 32)),   # kind 15: Floor Lamp (bright tech glow)
+    (["ELECA0"], 1, (1, 2, 3), (8, 16, 32)),   # kind 16: Tall Techno Pillar
+    (["CBRAA0"], 0, (3, 1, 2), (8, 16, 16)),   # kind 17: Candelabra
+    (["PLAYN0"], 2, (1, 2, 3), (5, 5, 5)),     # kind 18: Dead Marine
+    (["POL5A0"], 0, (3, 1, 2), (4, 4, 4)),     # kind 19: Pool of Blood & Gibs
+]
 BARREL_EXPLOSION_FRAMES = (
     "BEXPA0", "BEXPB0", "BEXPC0", "BEXPD0", "BEXPE0",
 )
@@ -305,11 +313,21 @@ WEAPON_FRAMES = (
     ("PISGC0",),
     ("PISGB0",),
 )
+SHOTGUN_FRAMES = (
+    ("SHTGA0",),
+    ("SHTGA0", "SHTFA0"),
+    ("SHTGB0",),
+    ("SHTGC0",),
+)
 WEAPON_PATCH_GEOMETRY = {
     "PISGA0": (44, 48, 102, 112),
     "PISGB0": (50, 52, 92, 108),
     "PISGC0": (42, 52, 102, 108),
     "PISFA0": (26, 24, 115, 96),
+    "SHTGA0": (44, 48, 106, 112),
+    "SHTFA0": (24, 20, 116, 94),
+    "SHTGB0": (44, 48, 106, 112),
+    "SHTGC0": (44, 48, 106, 112),
 }
 TITLE_CHR_WINDOW = 2
 TITLE_CHR_BASE_BANK = TITLE_CHR_WINDOW * 64
@@ -505,6 +523,65 @@ def build_sprites(wadpath):
     assert max(weapon_scan_count) <= 8
     assert all(v <= 255 for v in weapon_frame_first + weapon_frame_count)
 
+    # Bake 4-frame Shotgun weapon sprites into pages 270..277 (<= 20 OAM slots/frame)
+    shotgun_oam = []
+    shotgun_frame_first, shotgun_frame_count = [], []
+    shotgun_frame_patterns = []
+    for layers in SHOTGUN_FRAMES:
+        frame_patterns = []
+        frame_pattern_ids = {}
+
+        def sg_pattern_id(pixels):
+            encoded = encode_tile(pixels[:8]) + encode_tile(pixels[8:])
+            if not any(encoded):
+                return None
+            if encoded not in frame_pattern_ids:
+                frame_pattern_ids[encoded] = len(frame_patterns)
+                frame_patterns.append(encoded)
+            return frame_pattern_ids[encoded]
+
+        canvas = [[None] * 256 for _ in range(160)]
+        bounds = []
+        for name in layers:
+            target_w, target_h, screen_x, screen_y = WEAPON_PATCH_GEOMETRY[name]
+            image = _scaled_picture_rgb(
+                wadlib, wad, palette, name, target_w, target_h)
+            bounds.append((screen_x, screen_y, target_w, target_h))
+            for y, row in enumerate(image):
+                for x, color in enumerate(row):
+                    if color is not None:
+                        canvas[screen_y + y][screen_x + x] = color
+        quantized = [[0] * 256 for _ in range(160)]
+        for y, row in enumerate(canvas):
+            for x, color in enumerate(row):
+                if color is not None:
+                    quantized[y][x] = 1 + min(
+                        range(3), key=lambda i: _wdist(color, choices[i]))
+        x0 = min(x for x, _y, _w, _h in bounds) // 8 * 8
+        x1 = (max(x + w for x, _y, w, _h in bounds) + 7) // 8 * 8
+        y0 = min(y for _x, y, _w, _h in bounds) // 16 * 16
+        y1 = (max(y + h for _x, y, _w, h in bounds) + 15) // 16 * 16
+        shotgun_frame_first.append(len(shotgun_oam) // 4)
+        sc = [0] * 160
+        for screen_y in range(y0, y1, 16):
+            for screen_x in range(x0, x1, 8):
+                pixels = [row[screen_x:screen_x + 8]
+                          for row in quantized[screen_y:screen_y + 16]]
+                pat = sg_pattern_id(pixels)
+                if pat is None:
+                    continue
+                shotgun_oam.extend([
+                    screen_y - 1,
+                    sprite_tile_byte(WEAPON_PATTERN_BASE + pat),
+                    0, screen_x])
+                for y in range(screen_y, screen_y + 16):
+                    sc[y] += 1
+        cnt = len(shotgun_oam) // 4 - shotgun_frame_first[-1]
+        assert 0 < cnt <= max(weapon_frame_count) and max(sc) <= 8
+        assert len(frame_patterns) <= WEAPON_PATTERN_CAP
+        shotgun_frame_count.append(cnt)
+        shotgun_frame_patterns.append(frame_patterns)
+
     patterns = []
     pattern_ids = {}
 
@@ -565,10 +642,8 @@ def build_sprites(wadpath):
                 assert meta_count[-1] > 0
         kind_world_h.append(max(1, round(native_h * 0.4)))
 
-    # Stateful E1M1 things exactly fill the 64-slot runtime payload. Six CHR
-    # pages are already occupied, so new gameplay kinds explicitly alias the
-    # closest existing art until area-banked sprite sets are introduced.
-    for source_kind in (0, 0, 2, 1, 1, 1, 1, 1, 4):
+    # Stateful E1M1 things + Shotgun Guy (kind 14 aliases POSS, tinted Pal 3).
+    for source_kind in (0, 0, 2, 1, 1, 1, 1, 1, 4, 4):
         kind_base.append(kind_base[source_kind])
         frame_masks.append(frame_masks[source_kind])
         kind_world_h.append(kind_world_h[source_kind])
@@ -616,21 +691,98 @@ def build_sprites(wadpath):
     assert len(barrel_exp_dx) == len(barrel_exp_tile)
     assert len(barrel_exp_dy) == len(barrel_exp_tile)
     assert len(barrel_exp_attr) == len(barrel_exp_tile)
-    assert len(patterns) <= WORLD_PATTERN_CAP
-    assert len(sprite_tile) <= 255
+    world_pattern_count = len(patterns)
+    # Bake Imp fireball (BAL1A0) into remaining 3 slots of the 6KB world atlas
+    # (1 pattern for 8px far, 2 patterns for 16px near -> 188 + 3 = 191 <= 192).
+    fb_pal = [NES_PAL[i] for i in WEAPON_PALETTE[1:]]
+    fb_tiles = []
+    for fbh in (8, 16):
+        img = _scaled_picture_rgb(wadlib, wad, palette, "BAL1A0", fbh, fbh)
+        qfb = [[0] * fbh for _ in range(16)]
+        yoff = 4 if fbh == 8 else 0
+        for y in range(fbh):
+            for x in range(fbh):
+                if img[y][x] is not None:
+                    qfb[yoff + y][x] = 1 + min(
+                        range(3), key=lambda i: _wdist(img[y][x], fb_pal[i]))
+        for dx in range(0, fbh, 8):
+            pix = [row[dx:dx + 8] for row in qfb]
+            pat = pattern_id(pix)
+            assert pat is not None
+            fb_tiles.append(sprite_tile_byte(pat))
+    assert len(fb_tiles) == 3
+    # Bake decorative E1M1 props (kinds 15..19) into the 7th 1KB world sprite page
+    # (patterns 191..223), deduplicating identical metasprite cell slices.
+    prop_slice_cache = {}
+    for names, attr, levels, class_heights in PROP_SPRITES:
+        kind_base.append(len(meta_first))
+        frame_masks.append(len(names) - 1)
+        assert len(names) == 1
+        thresholds = _sprite_thresholds(wadlib, wad, palette, names)
+        name = names[0]
+        _width, native_h, _left, _top, _source = wadlib.decode_picture(wad, name)
+        for target_h in class_heights:
+            image = _scaled_picture(
+                wadlib, wad, palette, name, target_h, thresholds, levels)
+            image_h, image_w = len(image), len(image[0])
+            image_x = -(image_w // 2)
+            image_y = -image_h
+            cell_x0 = (image_x // 8) * 8
+            cell_x1 = ((image_x + image_w + 7) // 8) * 8
+            cell_y0 = (image_y // 16) * 16
+            cells = []
+            for dy in range(cell_y0, 0, 16):
+                for dx in range(cell_x0, cell_x1, 8):
+                    pixels = []
+                    for py in range(16):
+                        sy = dy + py - image_y
+                        pixels.append([
+                            image[sy][dx + px - image_x]
+                            if (0 <= sy < image_h and
+                                0 <= dx + px - image_x < image_w) else 0
+                            for px in range(8)
+                        ])
+                    pattern = pattern_id(pixels)
+                    if pattern is None:
+                        continue
+                    cells.append((dx & 0xFF, dy & 0xFF,
+                                  sprite_tile_byte(pattern), attr))
+            key = tuple(cells)
+            if key in prop_slice_cache:
+                first, count = prop_slice_cache[key]
+            else:
+                first = len(sprite_tile)
+                for cdx, cdy, ctile, cattr in cells:
+                    sprite_dx.append(cdx)
+                    sprite_dy.append(cdy)
+                    sprite_tile.append(ctile)
+                    sprite_attr.append(cattr)
+                count = len(sprite_tile) - first
+                prop_slice_cache[key] = (first, count)
+            meta_first.append(first)
+            meta_count.append(count)
+            assert count > 0
+        kind_world_h.append(max(1, min(32, round(native_h * 0.4))))
+    assert len(patterns) <= WORLD_PATTERN_CAP, f"world patterns {len(patterns)} > {WORLD_PATTERN_CAP}"
+    assert len(sprite_tile) <= 255, f"world cells {len(sprite_tile)} > 255"
     assert len(barrel_exp_tile) <= 255
     assert all(v <= 255 for v in meta_first + meta_count)
     assert all(v <= 255 for v in
                barrel_exp_meta_first + barrel_exp_meta_count)
-    world_pattern_data = b"".join(patterns).ljust(6 * 1024, b"\0")
+    world_pattern_data = b"".join(patterns).ljust(7 * 1024, b"\0")
     weapon_pattern_data = b"".join(
-        b"".join(frame).ljust(2 * 1024, b"\0")
+        b"".join(frame).ljust(1024, b"\0")
         for frame in weapon_frame_patterns)
-    pattern_data = (world_pattern_data + weapon_pattern_data).ljust(
-        4 * BANK_BYTES, b"\0")
+    shotgun_pattern_data = b"".join(
+        b"".join(frame).ljust(1024, b"\0")
+        for frame in shotgun_frame_patterns)
+    pattern_data = (world_pattern_data + weapon_pattern_data +
+                    shotgun_pattern_data).ljust(4 * BANK_BYTES, b"\0")
     assert len(pattern_data) == 4 * BANK_BYTES
-    weapon_chr_pages = [WEAPON_CHR_BASE_PAGE + frame * 2
+    weapon_chr_pages = [WEAPON_CHR_BASE_PAGE + frame
                         for frame in range(len(WEAPON_FRAMES))]
+    shotgun_chr_pages = [SHOTGUN_CHR_BASE_PAGE + frame
+                         for frame in range(len(SHOTGUN_FRAMES))]
     metadata = {
         "sprite_palettes": SPRITE_PALETTES,
         "weapon_oam": weapon_oam,
@@ -639,6 +791,12 @@ def build_sprites(wadpath):
         "weapon_frame_pattern_count": [len(frame) for frame in weapon_frame_patterns],
         "weapon_chr_page_lo": [page & 0xFF for page in weapon_chr_pages],
         "weapon_chr_page_hi": [page >> 8 for page in weapon_chr_pages],
+        "shotgun_oam": shotgun_oam,
+        "shotgun_frame_first": shotgun_frame_first,
+        "shotgun_frame_count": shotgun_frame_count,
+        "shotgun_chr_page_lo": [page & 0xFF for page in shotgun_chr_pages],
+        "shotgun_chr_page_hi": [page >> 8 for page in shotgun_chr_pages],
+        "fireball_tiles": fb_tiles,
         "weapon_scan_count": weapon_scan_count,
         "world_kind_meta_base": kind_base,
         "world_kind_frame_mask": frame_masks,
@@ -981,7 +1139,7 @@ def build_slope_top_near_bank(ceil_lvl):
 def texture_style_byte(slot_index, ramp):
     """Pack hue ramp (bit 7) and texture slot index (0..15) for Option C
     VQ codebook lookup."""
-    return (ramp << 7) | (slot_index & 0x0F)
+    return (ramp << 7) | (slot_index & 0x1F)
 
 
 def _resample_wad_128x64(wadpath, names):
@@ -1139,15 +1297,15 @@ def option_a_banks(flat_bank=60, wad_maps_128x64=None):
     banks[10].extend(build_slope_top_near_bank(1))
     assert len(banks[10]) // TILE_BYTES == 256
 
-    # --- Banks 11..59: Option C BX3D VQ Codebook (all 16 WAD textures x 5 slopes) ---
-    # Logical tiles: 16 tex x 5 slopes x 4 shades x 16 u-phases x 8 v-rows = 40,960
+    # --- Banks 11..59: Option C BX3D VQ Codebook (16 or 32 WAD textures x 7 slopes) ---
     maps = list(wad_maps_128x64 or [])
-    while len(maps) < 16:
+    ntex_cb = 32 if len(maps) > 16 else 16
+    while len(maps) < ntex_cb:
         maps.append(maps[0] if maps else [[(128, 128, 128)] * 128 for _ in range(64)])
 
     # Pre-smooth + gently sharpen each 128x64 texture once
     smoothed = []
-    for ti in range(16):
+    for ti in range(ntex_cb):
         rgb = maps[ti]
         lums = sorted(_lum(p) for row in rgb for p in row)
         n = len(lums)
@@ -1185,7 +1343,7 @@ def option_a_banks(flat_bank=60, wad_maps_128x64=None):
     logical = []  # flat list of bytes(64) tones (0..3)
     for s_idx in range(nslopes):
         sy_off = shear_y[s_idx]
-        for ti in range(16):
+        for ti in range(ntex_cb):
             tex = smoothed[ti]
             for d in range(4):
                 bias = WALL_TONE_BIAS[d]
@@ -1258,15 +1416,18 @@ def option_a_banks(flat_bank=60, wad_maps_128x64=None):
         pix = [[TONE_TO_COLOR[tbuf[y * 8 + x]] for x in range(8)] for y in range(8)]
         banks[b_idx].extend(encode_tile(pix))
 
-    # Build 14 x 8KB PRG codebook binary (112 KiB):
-    # Bank cb_idx = s * 2 + (t >> 3), each of 8 textures uses 1024B:
-    #   +0..511:   nt byte  (cid & 255)
-    #   +512..1023: chr_bank (11 + (cid >> 8))
-    cb_bin = bytearray(nslopes * 2 * 8192)
+    # Build 14 or 28 x 8KB PRG codebook binary (112 KiB for 16 tex, 224 KiB for 32 tex):
+    # Group A (textures 0..15):  CB00..CB13, cb_idx = s * 2 + (t >> 3)
+    # Group B (textures 16..31): CB14..CB27, cb_idx = 14 + s * 2 + ((t - 16) >> 3)
+    cb_banks = nslopes * (4 if ntex_cb > 16 else 2)
+    cb_bin = bytearray(cb_banks * 8192)
     idx = 0
     for s_idx in range(nslopes):
-        for ti in range(16):
-            cb_idx = s_idx * 2 + (ti >> 3)
+        for ti in range(ntex_cb):
+            if ti < 16:
+                cb_idx = s_idx * 2 + (ti >> 3)
+            else:
+                cb_idx = nslopes * 2 + s_idx * 2 + ((ti - 16) >> 3)
             base_off = cb_idx * 8192 + (ti & 7) * 1024
             for entry in range(512):
                 cid = tile_to_cid[logical[idx]]
@@ -1479,10 +1640,10 @@ def slice_banks(strips, max_cls, fixed_flat=None):
 def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
                bg_palettes, hud=None, sec_pal=None, vhalf=None,
                sprite_meta=None, title=None, tex_style=None, light8=None,
-               cb_bin_name=None):
+               cb_bin_name=None, cb_banks=None):
     option_a = tex_style is not None
     if option_a:
-        tables = [("tex_style", (tex_style + [0] * 16)[:16]),
+        tables = [("tex_style", (tex_style + [0] * 32)[:32]),
                   ("light8_tbl", light8),
                   ("bg_palettes", bg_palettes)]
     else:
@@ -1517,6 +1678,8 @@ def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
             f.write(".export weapon_frame_first, weapon_frame_count\n")
             f.write(".export weapon_frame_pattern_count\n")
             f.write(".export weapon_chr_page_lo, weapon_chr_page_hi\n")
+            f.write(".export shotgun_oam, shotgun_frame_first, shotgun_frame_count\n")
+            f.write(".export shotgun_chr_page_lo, shotgun_chr_page_hi, fireball_tiles\n")
             f.write(".export weapon_scan_count\n")
             f.write(".export world_kind_meta_base, world_kind_frame_mask\n")
             f.write(".export world_kind_world_h\n")
@@ -1598,7 +1761,16 @@ def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
                     f"{sprite_meta['world_pattern_count']}\n")
             for name in ("weapon_frame_first", "weapon_frame_count",
                          "weapon_frame_pattern_count", "weapon_chr_page_lo",
-                         "weapon_chr_page_hi", "weapon_scan_count", "weapon_oam"):
+                         "weapon_chr_page_hi", "shotgun_chr_page_lo",
+                         "shotgun_chr_page_hi", "fireball_tiles",
+                         "weapon_scan_count", "weapon_oam"):
+                vals = sprite_meta[name]
+                f.write(f"{name}:\n")
+                for i in range(0, len(vals), 16):
+                    f.write("    .byte " + ", ".join(
+                        f"${v:02X}" for v in vals[i:i+16]) + "\n")
+            f.write('.segment "HUDCODE"\n')
+            for name in ("shotgun_frame_first", "shotgun_frame_count", "shotgun_oam"):
                 vals = sprite_meta[name]
                 f.write(f"{name}:\n")
                 for i in range(0, len(vals), 16):
@@ -1613,7 +1785,8 @@ def write_luts(path, slice_tile, slice_bank, ntex, max_cls, vperiod,
                     f.write("    .byte " + ", ".join(
                         f"${v:02X}" for v in vals[i:i+16]) + "\n")
         if cb_bin_name:
-            for bi in range(len(VQ_SLOPES) * 2):
+            n_cb = cb_banks if cb_banks is not None else len(VQ_SLOPES) * 2
+            for bi in range(n_cb):
                 f.write(f'.segment "CB{bi:02d}"\n')
                 f.write(f'    .incbin "{cb_bin_name}", {bi * 8192}, 8192\n')
 
@@ -2037,7 +2210,8 @@ def main():
         cb_bin_name = os.path.basename(cb_bin_path)
     write_luts(luts_path, st, sb, len(strips),
                max_cls, vperiod, bg_palettes, hud, sec_pal, vhalf, sprite_meta,
-               title, tex_style=tex_style, light8=light8, cb_bin_name=cb_bin_name)
+               title, tex_style=tex_style, light8=light8, cb_bin_name=cb_bin_name,
+               cb_banks=(len(cb_bin) // 8192 if cb_bin is not None else None))
     with open(args.out, "wb") as f:
         f.write(data)
     print(f"wrote {args.out}: {len(data)} bytes, {used} tiles, "

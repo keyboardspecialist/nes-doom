@@ -104,8 +104,17 @@ irq_handler:
     lda #SPLIT2_CMP
     sta MMC5_IRQ_CMP
     inc irq_phase
+    ; Wait for MMC5 in-frame flag ($5204 bit 6) to re-assert after the line-160
+    ; mid-frame blank; ExAttr mode %01 forces writes to $00 while not in-frame.
+    ldx #60
+@wait_inframe:
+    bit MMC5_IRQ_EN
+    bvs @inframe_ok
+    dex
+    bne @wait_inframe
+@inframe_ok:
     ; Push 16 ExRAM columns (rows 0..19) while PPU renders HUD (rows 20..24)
-    ; in ExAttr mode %01 (~22.5 scanlines, finishes ~line 185 well before 199).
+    ; in ExAttr mode %01 (~22.5 scanlines, finishes ~line 187 well before 199).
     jsr push_ex_half
     pla
     tax

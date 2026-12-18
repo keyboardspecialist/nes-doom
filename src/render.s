@@ -54,6 +54,7 @@
 .import thing_y_lo, thing_y_hi, thing_kind
 .import MAP_THING_COUNT
 .import weapon_oam, weapon_frame_first, weapon_frame_count, weapon_scan_count
+.import shotgun_oam, shotgun_frame_first, shotgun_frame_count, fireball_tiles
 .import WEAPON_FRAME_COUNT, WEAPON_SLOT_CAP
 .import world_kind_meta_base, world_kind_frame_mask, world_kind_world_h
 .import world_meta_first, world_meta_count
@@ -63,11 +64,13 @@
 .import monster_thing_idx, MONSTER_COUNT
 .import update_enemies
 .import init_doors, update_doors, try_use, check_walk_special
+.import draw_subsector_fireballs
 .endif
 .export render_frame, init_camera, do_seg, fetch_vertex, sub_cam, zdot, xdot
 .export move_blocked, move_blocked_leaf, move_leaf, move_radius
 .ifdef E1M1
 .export draw_subsector_things, init_oam_set
+.export rzh_lookup, shift3_cx, spr_scan_count, spr_current_ss
 .endif
 
 .segment "BSS"
@@ -229,7 +232,15 @@ render_frame:
     sta SHOT_BEST_HI
 :
     jsr expire_explosions
+    lda prg8000_sh
+    pha
+    lda #HUD_CODE_BANK
+    sta prg8000_sh
+    sta MMC5_PRG_8000
     jsr collect_pickups
+    pla
+    sta prg8000_sh
+    sta MMC5_PRG_8000
     jsr update_enemies
 .endif
     jsr find_sector     ; -> cam_sec, X = cam_ss; eye follows camera sector floor
@@ -1669,6 +1680,8 @@ shot_damage:
 
 ; A = high byte of a four-page OAM set. Each page is initialized with one
 ; generated weapon frame; unused weapon-envelope and world slots stay hidden.
+; Lives in HUDCODE (called only at boot from main.s) to keep CODE roomy.
+.segment "HUDCODE"
 init_oam_set:
     sta spr_oam_ptr+1
     lda #0
@@ -1719,7 +1732,7 @@ init_oam_set:
 ; Collect pickups after movement so gameplay state and the following render
 ; pass observe the same camera position. Distances are s11.4: a 16-unit radius
 ; has squared radius 65536, represented by carry from the 16-bit square sum.
-.segment "FIXED"
+; Lives in HUDCODE ($8000-$9FFF); thing_* tables live in LUT01 ($A000-$BFFF).
 collect_pickups:
     lda pickup_valid
     beq @scan_pickups
@@ -1861,10 +1874,7 @@ collect_pickups:
     beq @shells
     cmp #11
     beq @shell_box
-    ; Shotgun is represented as a useful shell/ammo pickup until weapon
-    ; switching exists.
-    lda #20
-    bne @add_ammo
+    jmp @shotgun
 @blue_armor_pickup:
     ; ARM2 is left in the world when it cannot improve armor.
     lda PL_ARMOR
@@ -1939,6 +1949,26 @@ collect_pickups:
     lda #200
 :   sta PL_AMMO
     jmp @consume
+@shotgun:
+    ; Shotgun pickup: grant Shotgun, auto-equip, and add 20 shells/ammo.
+    lda PL_WEAPONS_OWNED
+    and #$02
+    bne @shell_box          ; already owned: act as ammo pickup
+    lda PL_WEAPONS_OWNED
+    ora #$02
+    sta PL_WEAPONS_OWNED
+    lda #1
+    sta PL_CUR_WEAPON
+    lda PL_AMMO
+    clc
+    adc #20
+    bcc :+
+    lda #200
+:   cmp #201
+    bcc :+
+    lda #200
+:   sta PL_AMMO
+    jmp @consume
 @health:
     lda PL_HEALTH
     cmp #200
@@ -1986,6 +2016,7 @@ collect_pickups:
 @done:
     rts
 
+.segment "FIXED"
 thing_is_active:
     lda spr_thing
     lsr
@@ -2004,6 +2035,41 @@ thing_is_active:
 pickup_bits:
     .byte $01, $02, $04, $08, $10, $20, $40, $80
 
+; Returns Z=1 (beq) if A is a monster kind (4=Zombieman, 13=Imp, 14=Shotgun Guy).
+is_monster_kind:
+    cmp #4
+    beq @yes
+    cmp #13
+    beq @yes
+    cmp #14
+@yes:
+    rts
+
+; Authentic Doom Shotgun Guy drop: grant Shotgun (auto-equip if new) + 4 shells.
+shotgun_guy_drop:
+    lda PL_WEAPONS_OWNED
+    and #$02
+    bne @add4
+    lda PL_WEAPONS_OWNED
+    ora #$02
+    sta PL_WEAPONS_OWNED
+    lda #1
+    sta PL_CUR_WEAPON
+@add4:
+    lda PL_AMMO
+    clc
+    adc #4
+    bcc :+
+    lda #200
+:   cmp #201
+    bcc :+
+    lda #200
+:   sta PL_AMMO
+    lda #1
+    sta HUD_DIRTY
+    sta PICKUP_SOUND_PENDING
+    rts
+
 ; Expiration is simulation state, not visibility state. Scan every render so
 ; offscreen death animations cannot wrap their byte-sized ages and replay.
 .segment "CODE"
@@ -2019,9 +2085,7 @@ expire_explosions:
     lda thing_kind,x
     cmp #3
     beq @dead_kind
-    cmp #4
-    beq @dead_kind
-    cmp #13
+    jsr is_monster_kind
     bne @next
 @dead_kind:
     sta spr_frame
@@ -2030,7 +2094,7 @@ expire_explosions:
     beq @next_x
     ldy #60
     lda spr_frame
-    cmp #4
+    jsr is_monster_kind
     bne :+
     ldy #96
 :   sty spr_tmp
@@ -2072,6 +2136,27 @@ sprite_frame_begin:
     ldx rf_back
     lda BUFA_OAM_SET,x
     sta spr_oam_ptr+1
+    ; Re-stamp weapon slots 0..19 in this OAM set if PL_CUR_WEAPON changed!
+    sec
+    sbc #>OAMA              ; 0 (OAMA), 4 (OAMB), 8 (OAMC)
+    lsr
+    lsr                     ; 0, 1, 2
+    tax
+    lda OAM_WEAPON_LOADED,x
+    cmp PL_CUR_WEAPON
+    beq @wep_ok
+    lda PL_CUR_WEAPON
+    sta OAM_WEAPON_LOADED,x
+    lda prg8000_sh
+    pha
+    lda #HUD_CODE_BANK
+    sta prg8000_sh
+    sta MMC5_PRG_8000
+    jsr stamp_weapon_oam_impl
+    pla
+    sta prg8000_sh
+    sta MMC5_PRG_8000
+@wep_ok:
     ldx #<WEAPON_FRAME_COUNT
 @frame:
     lda #$FF
@@ -2114,6 +2199,14 @@ sprite_frame_begin:
 ; geometry in front of these things.
 draw_subsector_things:       ; X = subsector
     stx spr_current_ss
+    lda FB_ACTIVE
+    ora FB_ACTIVE+1
+    ora FB_ACTIVE+2
+    ora FB_ACTIVE+3
+    beq @no_fb
+    jsr draw_subsector_fireballs
+    ldx spr_current_ss
+@no_fb:
     lda ss_thing_count,x
     beq @monsters_only
     sta spr_things_left
@@ -2132,9 +2225,7 @@ draw_subsector_things:       ; X = subsector
 @thing:
     ldy spr_thing
     lda thing_kind,y
-    cmp #4
-    beq @static_next
-    cmp #13
+    jsr is_monster_kind
     beq @static_next
     jsr project_world_thing
 @static_next:
@@ -2201,9 +2292,7 @@ project_world_thing:
 :
     ldy spr_thing
     lda thing_kind,y
-    cmp #4
-    beq @monster_position
-    cmp #13
+    jsr is_monster_kind
     bne @static_position
 @monster_position:
     ldx spr_monster
@@ -2341,9 +2430,7 @@ project_world_thing:
     lda thing_kind,y
     cmp #3
     beq @barrel
-    cmp #4
-    beq @zombie
-    cmp #13
+    jsr is_monster_kind
     beq @zombie
     jmp @normal_sprite
 @barrel:
@@ -2522,9 +2609,7 @@ consider_shot_candidate:
     lda thing_kind,y
     cmp #3
     beq @shootable
-    cmp #4
-    beq @shootable
-    cmp #13
+    jsr is_monster_kind
     beq @shootable
     rts
 @shootable:
@@ -2542,9 +2627,7 @@ consider_shot_candidate:
     bcs @out
 @range_ok:
     lda spr_frame
-    cmp #4
-    beq @zombie_lateral
-    cmp #13
+    jsr is_monster_kind
     beq @zombie_lateral
     lda ttx+1
     beq @lateral_positive
@@ -2620,6 +2703,11 @@ resolve_pending_shots:
 @hit:
     inc HIT_COUNT
     jsr roll_shot_damage
+    ldx SHOT_WEAPON_USED
+    beq @dmg_ready
+    asl                     ; Shotgun blast: 4x damage (20, 40, or 60)
+    asl
+@dmg_ready:
     cmp THING_HEALTH,y
     bcs shot_kill
     sta spr_tmp
@@ -2647,6 +2735,9 @@ shot_kill:
     inc BARREL_KILLS
     jmp shot_clear
 :   inc ZOMBIE_KILLS
+    cmp #14
+    bne shot_clear
+    jsr shotgun_guy_drop
 shot_clear:
     lda #0
     sta SHOT_PENDING
@@ -2771,6 +2862,11 @@ emit_world_cell:
     lda barrel_exp_attr,y
     jmp @have_attr
 :   lda world_sprite_attr,y
+    ldx spr_thing
+    ldy thing_kind,x
+    cpy #14                 ; Shotgun Guy -> cool dark steel armor (palette 3)
+    bne @have_attr
+    ora #3
 @have_attr:
     sta spr_toprow
     ldy spr_oam_off
@@ -4324,7 +4420,7 @@ do_seg_check_proj:
     bvc :+
     lda #$78
 :   sta seg_hf
-    lda sec_light,x
+    lda SECTOR_LIGHT_RT,x
     sta seg_light
     tay
     lda light_row_off,y
@@ -4557,23 +4653,32 @@ do_seg_check_proj:
     ; directional fake-contrast bias, and lighting.
 .ifdef E1M1
     ; Read precomputed Doom fake-contrast direction bias from bits 4..5 of tex_low
-    ; (0 = N/S bright, 1 = diag, 2 = E/W dark) and texture styles.
-    ldy #6
-    lda (wall_ptr),y    ; tex (mid/upper)
-    and #$0F
-    tax
-    lda tex_style,x
-    sta seg_style
+    ; (0 = N/S bright, 1 = diag, 2 = E/W dark) and 5-bit texture slots (0..31):
+    ; bit 6 of tex_low = mid/upper tex bit 4, bit 7 of tex_low = lower tex bit 4.
     ldy #7
-    lda (wall_ptr),y    ; (dir_bias << 4) | tex_low
+    lda (wall_ptr),y    ; (texl[4]<<7) | (tex[4]<<6) | (dir_bias<<4) | texl[3:0]
+    sta mtmp
+    and #$30
     tax
     lda shr4_tbl,x
     sta seg_dir_bias
-    txa
+    lda mtmp
     and #$0F
-    tax
+    bit mtmp            ; N = bit 7 = lower tex bit 4
+    bpl :+
+    ora #$10
+:   tax
     lda tex_style,x
     sta seg_style_l
+    ldy #6
+    lda (wall_ptr),y    ; tex (mid/upper)
+    and #$0F
+    bit mtmp            ; V = bit 6 = mid/upper tex bit 4
+    bvc :+
+    ora #$10
+:   tax
+    lda tex_style,x
+    sta seg_style
     ; (sectors already loaded above for E1M1 open-portal detection!)
 .else
     ldy #6
@@ -5185,16 +5290,16 @@ emit_column_m5:
     sta (dst_nt),y
     ldx #0              ; bright
     cpy fl_thr
-    bcs :++
+    bcs :+
     ldx #$40            ; rows near the horizon are far -> dark
     iny
     cpy fl_thr
     dey
-    bne :++
+    bne :+
     lda cur_col         ; boundary row: dither by column parity
     lsr
-    bcc :++
-:   ldx #0
+    bcc :+
+    ldx #0
 :   txa
     ora #FLOOR_EX
     sta (dst_ex),y
@@ -5476,16 +5581,16 @@ emit_column_m5:
     sta (dst_nt),y
     ldx #0              ; bright
     cpy fl_thr
-    bcs :++
+    bcs :+
     ldx #$40            ; rows near the horizon are far -> dark
     iny
     cpy fl_thr
     dey
-    bne :++
+    bne :+
     lda cur_col         ; boundary row: dither by column parity
     lsr
-    bcc :++
-:   ldx #0
+    bcc :+
+    ldx #0
 :   txa
     ora #FLOOR_EX
     sta (dst_ex),y
@@ -5585,9 +5690,9 @@ setup_wall_part:
     inx
 @swp_go:
     lda cur_style
-    and #$0F
+    and #$1F
     tay
-    lda style_cb_base,y     ; $90 (slots 0..7) or $91 (slots 8..15)
+    lda style_cb_base,y     ; $90/$91 (slots 0..15) or $A1/$A2 (slots 16..31)
     sta mtmp
     clc
     adc seg_sl_top
@@ -5620,7 +5725,13 @@ style_cb_base:
     .byte CB_BANK_BASE, CB_BANK_BASE, CB_BANK_BASE, CB_BANK_BASE
     .byte CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1
     .byte CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1, CB_BANK_BASE+1
+    .byte CB_BANK_BASE2, CB_BANK_BASE2, CB_BANK_BASE2, CB_BANK_BASE2
+    .byte CB_BANK_BASE2, CB_BANK_BASE2, CB_BANK_BASE2, CB_BANK_BASE2
+    .byte CB_BANK_BASE2+1, CB_BANK_BASE2+1, CB_BANK_BASE2+1, CB_BANK_BASE2+1
+    .byte CB_BANK_BASE2+1, CB_BANK_BASE2+1, CB_BANK_BASE2+1, CB_BANK_BASE2+1
 style_nt_hi:
+    .byte $A0, $A4, $A8, $AC, $B0, $B4, $B8, $BC
+    .byte $A0, $A4, $A8, $AC, $B0, $B4, $B8, $BC
     .byte $A0, $A4, $A8, $AC, $B0, $B4, $B8, $BC
     .byte $A0, $A4, $A8, $AC, $B0, $B4, $B8, $BC
 
@@ -5790,6 +5901,79 @@ init_wall_subrun_ram:
     sta wall_subrun_ram,x
     dex
     bpl @cpy
+    rts
+
+; Re-stamp slots 0..WEAPON_SLOT_CAP-1 across all 4 pages of the OAM set at
+; spr_oam_ptr+1 with Pistol (PL_CUR_WEAPON=0) or Shotgun (PL_CUR_WEAPON=1).
+; Preserves spr_oam_ptr+1! Runs in HUDCODE only on weapon switch frames.
+stamp_weapon_oam_impl:
+    lda #0
+    sta spr_class
+@sw_frame:
+    lda #$FF
+    ldy #0
+@sw_hide:
+    sta (spr_oam_ptr),y
+    iny
+    cpy #<(WEAPON_SLOT_CAP * 4)
+    bne @sw_hide
+    ldx spr_class
+    lda PL_CUR_WEAPON
+    bne @sw_sg
+    lda weapon_frame_first,x
+    sta tptr
+    lda #0
+    sta tptr+1
+    asl tptr
+    rol tptr+1
+    asl tptr
+    rol tptr+1
+    lda tptr
+    clc
+    adc #<weapon_oam
+    sta tptr
+    lda tptr+1
+    adc #>weapon_oam
+    sta tptr+1
+    lda weapon_frame_count,x
+    jmp @sw_copy_go
+@sw_sg:
+    lda shotgun_frame_first,x
+    sta tptr
+    lda #0
+    sta tptr+1
+    asl tptr
+    rol tptr+1
+    asl tptr
+    rol tptr+1
+    lda tptr
+    clc
+    adc #<shotgun_oam
+    sta tptr
+    lda tptr+1
+    adc #>shotgun_oam
+    sta tptr+1
+    lda shotgun_frame_count,x
+@sw_copy_go:
+    asl
+    asl
+    sta spr_cells_left
+    ldy #0
+@sw_copy:
+    lda (tptr),y
+    sta (spr_oam_ptr),y
+    iny
+    dec spr_cells_left
+    bne @sw_copy
+    inc spr_oam_ptr+1
+    inc spr_class
+    lda spr_class
+    cmp #<WEAPON_FRAME_COUNT
+    bne @sw_frame
+    lda spr_oam_ptr+1
+    sec
+    sbc #<WEAPON_FRAME_COUNT
+    sta spr_oam_ptr+1
     rts
 
 .segment "BSS"

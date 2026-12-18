@@ -17,9 +17,17 @@ local function write16(address, value)
   emu.write(address + 1, math.floor(value / 256), MT)
 end
 
+local MONSTER_X_LO = 0x7960
+local MONSTER_Y_LO = 0x79A0
+local MONSTER_SS = 0x79E0
+local MONSTER_LAST_MOVE = 0x6AC2
+local MONSTER_LAST_ATTACK = 0x07E0
+local THING_ACTIVE = 0x7760
+local SLOT = 8 -- first HMP Zombieman (thing 40, ss 147)
+
 local function monster16(base, slot, value)
   emu.write(base + slot, value % 256, MT)
-  emu.write(base + 8 + slot, math.floor(value / 256), MT)
+  emu.write(base + 32 + slot, math.floor(value / 256), MT)
 end
 
 emu.addEventCallback(function()
@@ -36,7 +44,7 @@ emu.addEventCallback(function()
     -- Move onto the last full-map item. Successful collision checks switch the
     -- banked $A000 window, so collection must restore the common metadata bank.
     emu.write(0x6A05, 50, MT)
-    pickupBitsBefore = emu.read(0x6A0F, MT)
+    pickupBitsBefore = emu.read(THING_ACTIVE + 14, MT) -- thing 114 = byte 14, bit 2 (0x04)
     write16(0x30, 0x6380); write16(0x32, 0x0666)
     write16(0x34, 0x0000)
     state = "pickup_move"
@@ -55,27 +63,26 @@ emu.addEventCallback(function()
 
   elseif state == "pickup_verify" then
     if frames - stateAt > 30 then
-      local pickupBits = emu.read(0x6A0F, MT)
-      if math.floor(pickupBits / 128) % 2 ~= 0 then
+      local pickupBits = emu.read(THING_ACTIVE + 14, MT)
+      if math.floor(pickupBits / 4) % 2 ~= 0 then
         return fail("moving through full-map stimpack did not collect it")
       end
       if emu.read(0x6A05, MT) ~= 60 or emu.read(0x6A2C, MT) ~= 1 then
         return fail("full-map stimpack reward was not applied exactly once")
       end
-      if pickupBits ~= pickupBitsBefore - 0x80 then
+      if pickupBits ~= pickupBitsBefore - 0x04 then
         return fail(string.format("stimpack active bits changed %02X -> %02X",
           pickupBitsBefore, pickupBits))
       end
 
-      -- Keep only monster slot 0 alive and trace across a thin static wall.
-      for slot = 1, 5 do
-        local thing = ({21, 29, 30, 44, 46})[slot]
+      -- Keep only HMP Zombieman slot 8 (thing 40) alive and trace across a thin static wall.
+      for _, thing in ipairs({41, 53, 59, 76, 84}) do
         emu.write(0x6A2D + thing, 0, MT)
       end
       write16(0x30, 0x3F66); write16(0x32, 0x38DA)
-      monster16(0x6AC2, 0, 0x3F66); monster16(0x6AD2, 0, 0x3E1A)
-      emu.write(0x6AE2, 0, MT)
-      emu.write(0x6AF2, (emu.read(0x00, MT) - 64) % 256, MT)
+      monster16(MONSTER_X_LO, SLOT, 0x3F66); monster16(MONSTER_Y_LO, SLOT, 0x3E1A)
+      emu.write(MONSTER_SS + SLOT, 0, MT)
+      emu.write(MONSTER_LAST_ATTACK + SLOT, (emu.read(0x00, MT) - 64) % 256, MT)
       emu.write(0x6A05, 200, MT)
       attacksBefore = emu.read(0x6AFC, MT)
       state = "static_wall"
@@ -83,7 +90,7 @@ emu.addEventCallback(function()
     end
 
   elseif state == "static_wall" then
-    emu.write(0x6AEA, emu.read(0x00, MT), MT)
+    emu.write(MONSTER_LAST_MOVE + SLOT, emu.read(0x00, MT), MT)
     if frames - stateAt == 100 then
       if emu.read(0x6AFC, MT) ~= attacksBefore then
         return fail("enemy attacked through static wall")
@@ -93,27 +100,27 @@ emu.addEventCallback(function()
     end
 
   elseif state == "wall_pursuit" then
-    emu.write(0x6AF2, emu.read(0x00, MT), MT)
+    emu.write(MONSTER_LAST_ATTACK + SLOT, emu.read(0x00, MT), MT)
     if frames - stateAt >= 185 then
-      emu.write(0x6AEA, emu.read(0x00, MT), MT) -- let any active move_enemy finish before teleport
+      emu.write(MONSTER_LAST_MOVE + SLOT, emu.read(0x00, MT), MT) -- let any active move_enemy finish before teleport
     end
     if frames - stateAt == 200 then
-      local monsterY = emu.read(0x6AD2, MT) + 256 * emu.read(0x6ADA, MT)
+      local monsterY = emu.read(MONSTER_Y_LO + SLOT, MT) + 256 * emu.read(MONSTER_Y_LO + 32 + SLOT, MT)
       if monsterY >= 0x3E1A then return fail("enemy did not pursue player") end
       if monsterY < 0x3D9A then return fail("enemy pursued through static wall") end
       write16(0x30, 0x3F66); write16(0x32, 0x3F1A)
-      emu.write(0x6AF2, (emu.read(0x00, MT) - 64) % 256, MT)
+      emu.write(MONSTER_LAST_ATTACK + SLOT, (emu.read(0x00, MT) - 64) % 256, MT)
       state = "static_clear"
       stateAt = frames
     end
 
   elseif state == "static_clear" then
-    emu.write(0x6AEA, emu.read(0x00, MT), MT)
+    emu.write(MONSTER_LAST_MOVE + SLOT, emu.read(0x00, MT), MT)
     if emu.read(0x6AFC, MT) > attacksBefore then
       -- Place the same monster across the closed start door.
       write16(0x30, 0x3C66); write16(0x32, 0x3F33)
-      monster16(0x6AC2, 0, 0x3F33); monster16(0x6AD2, 0, 0x3F33)
-      emu.write(0x6AF2, (emu.read(0x00, MT) - 64) % 256, MT)
+      monster16(MONSTER_X_LO, SLOT, 0x3F33); monster16(MONSTER_Y_LO, SLOT, 0x3F33)
+      emu.write(MONSTER_LAST_ATTACK + SLOT, (emu.read(0x00, MT) - 64) % 256, MT)
       attacksBefore = emu.read(0x6AFC, MT)
       state = "closed_los"
       stateAt = frames
@@ -122,21 +129,21 @@ emu.addEventCallback(function()
     end
 
   elseif state == "closed_los" then
-    emu.write(0x6AEA, emu.read(0x00, MT), MT) -- hold monster position
+    emu.write(MONSTER_LAST_MOVE + SLOT, emu.read(0x00, MT), MT) -- hold monster position
     if frames - stateAt == 100 then
       if emu.read(0x6AFC, MT) ~= attacksBefore then
         return fail("enemy attacked through closed door")
       end
       emu.write(0x7820, 1, MT)
-      emu.write(0x6AF2, (emu.read(0x00, MT) - 64) % 256, MT)
+      emu.write(MONSTER_LAST_ATTACK + SLOT, (emu.read(0x00, MT) - 64) % 256, MT)
       state = "open_los"
       stateAt = frames
     end
 
   elseif state == "open_los" then
-    emu.write(0x6AEA, emu.read(0x00, MT), MT)
+    emu.write(MONSTER_LAST_MOVE + SLOT, emu.read(0x00, MT), MT)
     if emu.read(0x6AFC, MT) > attacksBefore then
-      emu.write(0x6A2D + 20, 0, MT)
+      emu.write(0x6A2D + 40, 0, MT)
       write16(0x30, 0x6050); write16(0x32, 0x3400)
       write16(0x34, 0x0000)
       state = "lift_start"

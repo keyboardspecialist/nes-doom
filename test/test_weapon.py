@@ -39,7 +39,7 @@ class SpriteTest(unittest.TestCase):
         local = logical_pattern - WEAPON_PATTERN_BASE
         self.assertGreaterEqual(local, 0)
         self.assertLess(local, self.meta["weapon_frame_pattern_count"][frame])
-        offset = 6 * 1024 + frame * 2 * 1024 + local * 32
+        offset = 7 * 1024 + frame * 1024 + local * 32
         return self.patterns[offset:offset + 32]
 
     def test_picture_decode_and_four_weapon_frames(self):
@@ -65,10 +65,10 @@ class SpriteTest(unittest.TestCase):
         meta = self.meta
         oam = meta["weapon_oam"]
         self.assertEqual(len(self.patterns), 16384)
-        self.assertEqual(meta["world_pattern_count"], 188)
+        self.assertEqual(meta["world_pattern_count"], 219)
         self.assertLessEqual(meta["world_pattern_count"], WORLD_PATTERN_CAP)
         self.assertEqual(meta["weapon_frame_pattern_count"], [17, 20, 17, 17])
-        self.assertEqual(meta["weapon_chr_page_lo"], [6, 8, 10, 12])
+        self.assertEqual(meta["weapon_chr_page_lo"], [7, 8, 9, 10])
         self.assertEqual(meta["weapon_chr_page_hi"], [1, 1, 1, 1])
         self.assertEqual(meta["weapon_frame_first"], [0, 17, 37, 54])
         self.assertEqual(meta["weapon_frame_count"], [17, 20, 17, 17])
@@ -125,18 +125,21 @@ class SpriteTest(unittest.TestCase):
                          [0, 2, 254, 1, 255])
         patterns, meta = self.patterns, self.meta
         self.assertEqual(meta["world_kind_meta_base"],
-                         [0, 6, 18, 21, 27, 0, 0, 18, 6, 6, 6, 6, 6, 27])
+                         [0, 6, 18, 21, 27, 0, 0, 18, 6, 6, 6, 6, 6, 27, 27,
+                          51, 54, 57, 60, 63])
         self.assertEqual(meta["world_kind_frame_mask"],
-                         [1, 3, 0, 1, 7, 1, 1, 0, 3, 3, 3, 3, 3, 7])
+                         [1, 3, 0, 1, 7, 1, 1, 0, 3, 3, 3, 3, 3, 7, 7,
+                          0, 0, 0, 0, 0])
         self.assertEqual(meta["world_kind_world_h"],
-                         [7, 6, 7, 13, 22, 7, 7, 7, 6, 6, 6, 6, 6, 22])
-        self.assertEqual(len(meta["world_meta_first"]), 51)
-        self.assertEqual(len(meta["world_meta_count"]), 51)
+                         [7, 6, 7, 13, 22, 7, 7, 7, 6, 6, 6, 6, 6, 22, 22,
+                          19, 32, 24, 6, 4])
+        self.assertEqual(len(meta["world_meta_first"]), 66)
+        self.assertEqual(len(meta["world_meta_count"]), 66)
 
         total = len(meta["world_sprite_tile"])
-        self.assertEqual(total, 227)
-        self.assertEqual(meta["world_meta_first"],
-                         list(accumulate([0] + meta["world_meta_count"][:-1])))
+        self.assertEqual(total, 255)
+        self.assertEqual(meta["world_meta_first"][:51],
+                         list(accumulate([0] + meta["world_meta_count"][:50])))
         for name in ("world_sprite_dx", "world_sprite_dy", "world_sprite_attr"):
             self.assertEqual(len(meta[name]), total)
         self.assertTrue(all((v if v < 128 else v - 256) % 8 == 0
@@ -344,8 +347,8 @@ class SpriteTest(unittest.TestCase):
         self.assertIn("WEAPON_FRAME_COUNT = 4", source)
         self.assertIn("WEAPON_SLOT_CAP = 20", source)
         self.assertIn("WEAPON_SPRITE_COUNT = 17", source)
-        self.assertIn("WEAPON_PATTERN_BASE = 192", source)
-        self.assertIn("WORLD_PATTERN_COUNT = 188", source)
+        self.assertIn("WEAPON_PATTERN_BASE = 224", source)
+        self.assertIn("WORLD_PATTERN_COUNT = 219", source)
 
         lut00 = source.index('.segment "LUT00"')
         lut01 = source.index('.segment "LUT01"')

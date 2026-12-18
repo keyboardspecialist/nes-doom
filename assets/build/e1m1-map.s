@@ -3,14 +3,16 @@
 .export ss_first_lo, ss_first_hi, ss_count, ss_sector
 .export ss_bx1, ss_by1, ss_bx2, ss_by2
 .export ss_thing_first, ss_thing_count
-.export thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind
+.export thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind, thing_skill
 .export monster_thing_idx, monster_spawn_ss
-.export sec_floor, sec_ceil, sec_light
+.export sec_floor, sec_ceil, sec_light, sec_special
 .export door_sector, door_closed, door_open
 .export door_use_x_lo, door_use_x_hi, door_use_y_lo, door_use_y_hi, door_use_id
 .export lift_sector, lift_high, lift_low
 .export lift_x1_lo, lift_x1_hi, lift_y1_lo, lift_y1_hi
 .export lift_x2_lo, lift_x2_hi, lift_y2_lo, lift_y2_hi
+.export ftrig_sector, ftrig_high, ftrig_low
+.export ftrig_x1_hi, ftrig_x2_hi, ftrig_y_lo, ftrig_y_hi
 .export exit_use_x_lo, exit_use_x_hi, exit_use_y_lo, exit_use_y_hi
 .export MAP_ROOT_NODE : absolute
 MAP_ROOT_NODE = 75
@@ -38,6 +40,8 @@ DOOR_COUNT = 1
 DOOR_USE_COUNT = 2
 .export LIFT_COUNT : absolute
 LIFT_COUNT = 0
+.export FLOOR_TRIG_COUNT : absolute
+FLOOR_TRIG_COUNT = 0
 .export EXIT_USE_COUNT : absolute
 EXIT_USE_COUNT = 0
 .export REJECT_ROWB : absolute
@@ -402,6 +406,8 @@ thing_y_hi:
     .byte $2B, $2C, $2C, $2A, $2F, $30, $28, $25, $25, $2C, $2A, $33, $34, $34, $28, $31
 thing_kind:
     .byte $02, $01, $01, $00, $00, $00, $00, $00, $00, $03, $03, $01, $01, $03, $01, $01
+thing_skill:
+    .byte $07, $07, $07, $07, $07, $07, $07, $07, $07, $07, $07, $07, $07, $07, $07, $07
 monster_thing_idx:
     ; empty
 monster_spawn_ss:
@@ -415,6 +421,9 @@ sec_ceil:
 sec_light:
     .byte $01, $01, $00, $00, $00, $00, $00, $00, $00, $00, $01, $01, $01, $01, $01, $01
     .byte $00, $01, $00, $00, $01, $01, $01, $00, $00, $00
+sec_special:
+    .byte $00, $00, $00, $00, $00, $07, $00, $00, $00, $00, $00, $00, $00, $00, $00, $00
+    .byte $00, $00, $00, $01, $00, $00, $00, $08, $08, $00
 door_sector:
     .byte $03
 door_closed:
@@ -452,6 +461,20 @@ lift_x2_hi:
 lift_y2_lo:
     ; empty
 lift_y2_hi:
+    ; empty
+ftrig_sector:
+    ; empty
+ftrig_high:
+    ; empty
+ftrig_low:
+    ; empty
+ftrig_x1_hi:
+    ; empty
+ftrig_x2_hi:
+    ; empty
+ftrig_y_lo:
+    ; empty
+ftrig_y_hi:
     ; empty
 exit_use_x_lo:
     ; empty

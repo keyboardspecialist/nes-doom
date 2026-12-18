@@ -263,7 +263,8 @@ def compute_subsector_pvs(verts, segs, nodes, subsectors, root):
 
 def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
              eye_rel, reject=None, things=None, doors=None, door_uses=None,
-              lifts=None, exit_uses=None, full=False):
+             lifts=None, exit_uses=None, floor_trigs=None, sec_specials=None,
+             *, full=False):
     vdata = []
     for (x, y) in verts:
         vdata += words(x) + words(y)
@@ -272,8 +273,9 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
         v1, v2, ulen, u0, tex, texl, front, back = seg[:8]
         vphase = seg[8] if len(seg) > 8 else 0
         vphase_l = seg[9] if len(seg) > 9 else 0
-        # Pack static Doom fake-contrast direction bias into unused bits 4..5 of
-        # tex_low: 0 = N/S (bright), 1 = diagonal, 2 = E/W (dark).
+        # Pack static Doom fake-contrast direction bias into bits 4..5 of
+        # tex_low (0 = N/S bright, 1 = diagonal, 2 = E/W dark), bit 4 of
+        # mid/upper texture into bit 6, and bit 4 of lower texture into bit 7.
         sdx = abs(verts[v2][0] - verts[v1][0])
         sdy = abs(verts[v2][1] - verts[v1][1])
         if sdy * 2 > sdx * 3:
@@ -282,7 +284,8 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
             dir_bias = 2
         else:
             dir_bias = 1
-        texl_packed = (texl & 0x0F) | (dir_bias << 4)
+        texl_packed = ((texl & 0x0F) | (dir_bias << 4) |
+                       (texl & 0x40) | ((texl & 0x10) << 3))
         sdata += [v1 & 0xFF, vphase, v2 & 0xFF, vphase_l]
         sdata += [ulen & 0xFF, u0 & 0xFF, tex, texl_packed, front,
                   0xFF if back is None else back]
@@ -302,23 +305,28 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
     assert len(thing_groups) == len(subsectors)
     ss_thing_first = []
     ss_thing_count = []
-    thing_x, thing_y, thing_kind = [], [], []
+    thing_x, thing_y, thing_kind, thing_skill = [], [], [], []
     monster_thing_idx, monster_spawn_ss = [], []
     for ss_index, group in enumerate(thing_groups):
         ss_thing_first.append(len(thing_kind))
         ss_thing_count.append(len(group))
-        for x, y, kind in group:
-            if kind in (4, 13):
+        for item in group:
+            x, y, kind = item[:3]
+            skill = item[3] if len(item) > 3 else 7
+            if kind in (4, 13, 14):
                 monster_thing_idx.append(len(thing_kind))
                 monster_spawn_ss.append(ss_index)
             thing_x.append(x)
             thing_y.append(y)
             thing_kind.append(kind)
+            thing_skill.append(skill)
     doors = doors or []
     door_uses = door_uses or []
     lifts = lifts or []
+    floor_trigs = floor_trigs or []
     exit_uses = exit_uses or []
-    assert len(doors) + len(lifts) <= 7
+    sec_specials = sec_specials if sec_specials is not None else [0] * len(sectors)
+    assert len(doors) + len(lifts) + len(floor_trigs) <= 7
     # per-subsector bbox (page bytes) — leaf-level culling is much tighter
     # than the node unions
     ss_bb = []
@@ -346,17 +354,20 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
     # enemy frames so picture-dependent pattern dedup cannot affect map trim.
     sprite_lut_reserve = 1280
     total = (len(vdata) + len(sdata) + len(ndata) + 8 * len(subsectors)
-             + 3 * len(sectors) + len(rej) + 16 * len(sectors) + 736
+             + 4 * len(sectors) + len(rej) + 16 * len(sectors) + 736
              + 2 * len(subsectors) + 5 * len(thing_kind)
               + 2 * len(monster_thing_idx) + 3 * len(doors)
-              + 5 * len(door_uses) + 11 * len(lifts) + 4 * len(exit_uses)
+              + 5 * len(door_uses) + 11 * len(lifts) + 7 * len(floor_trigs)
+              + 4 * len(exit_uses)
              + sprite_lut_reserve)
     if not full:
         assert total <= 8100, (f"map and sector palettes {total}B overflow "
                                "the 8KB LUT01 bank")
     assert len(nodes) <= 255 and len(subsectors) <= 255 and len(sectors) <= 254
-    assert len(thing_kind) <= MAX_RUNTIME_THINGS
-    assert len(monster_thing_idx) <= MAX_RUNTIME_MONSTERS
+    max_things = 128 if full else MAX_RUNTIME_THINGS
+    max_monsters = 32 if full else MAX_RUNTIME_MONSTERS
+    assert len(thing_kind) <= max_things
+    assert len(monster_thing_idx) <= max_monsters
     assert all(v <= 255 for v in ss_thing_first + ss_thing_count)
     if full:
         assert len(verts) <= 0xFFFF and len(segs) <= 0xFFFF
@@ -386,14 +397,16 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
         f.write(".export ss_first_lo, ss_first_hi, ss_count, ss_sector\n")
         f.write(".export ss_bx1, ss_by1, ss_bx2, ss_by2\n")
         f.write(".export ss_thing_first, ss_thing_count\n")
-        f.write(".export thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind\n")
+        f.write(".export thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind, thing_skill\n")
         f.write(".export monster_thing_idx, monster_spawn_ss\n")
-        f.write(".export sec_floor, sec_ceil, sec_light\n")
+        f.write(".export sec_floor, sec_ceil, sec_light, sec_special\n")
         f.write(".export door_sector, door_closed, door_open\n")
         f.write(".export door_use_x_lo, door_use_x_hi, door_use_y_lo, door_use_y_hi, door_use_id\n")
         f.write(".export lift_sector, lift_high, lift_low\n")
         f.write(".export lift_x1_lo, lift_x1_hi, lift_y1_lo, lift_y1_hi\n")
         f.write(".export lift_x2_lo, lift_x2_hi, lift_y2_lo, lift_y2_hi\n")
+        f.write(".export ftrig_sector, ftrig_high, ftrig_low\n")
+        f.write(".export ftrig_x1_hi, ftrig_x2_hi, ftrig_y_lo, ftrig_y_hi\n")
         f.write(".export exit_use_x_lo, exit_use_x_hi, exit_use_y_lo, exit_use_y_hi\n")
         for name, val in (("MAP_ROOT_NODE", root),
                           ("MAP_NODE_COUNT", len(nodes)),
@@ -408,6 +421,7 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
                             ("DOOR_COUNT", len(doors)),
                             ("DOOR_USE_COUNT", len(door_uses)),
                             ("LIFT_COUNT", len(lifts)),
+                            ("FLOOR_TRIG_COUNT", len(floor_trigs)),
                             ("EXIT_USE_COUNT", len(exit_uses)),
                           ("REJECT_ROWB", rowb),
                           ("PX_MIN_H", pxmin_h), ("PX_MAX_H", pxmax_h),
@@ -444,11 +458,13 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
             ("thing_y_lo", [v & 0xFF for v in thing_y]),
             ("thing_y_hi", [(v >> 8) & 0xFF for v in thing_y]),
             ("thing_kind", thing_kind),
+            ("thing_skill", thing_skill),
             ("monster_thing_idx", monster_thing_idx),
             ("monster_spawn_ss", monster_spawn_ss),
             ("sec_floor", [v & 0xFF for v in [s[0] for s in sectors]]),
             ("sec_ceil", [v & 0xFF for v in [s[1] for s in sectors]]),
             ("sec_light", [s[2] for s in sectors]),
+            ("sec_special", [v & 0xFF for v in sec_specials]),
             ("door_sector", [d[0] for d in doors]),
             ("door_closed", [d[1] & 0xFF for d in doors]),
             ("door_open", [d[2] & 0xFF for d in doors]),
@@ -458,8 +474,8 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
             ("door_use_y_hi", [(u[1] >> 8) & 0xFF for u in door_uses]),
             ("door_use_id", [u[2] for u in door_uses]),
             ("lift_sector", [v[0] for v in lifts]),
-            ("lift_high", [v[1] for v in lifts]),
-            ("lift_low", [v[2] for v in lifts]),
+            ("lift_high", [v[1] & 0xFF for v in lifts]),
+            ("lift_low", [v[2] & 0xFF for v in lifts]),
             ("lift_x1_lo", [v[3] & 0xFF for v in lifts]),
             ("lift_x1_hi", [(v[3] >> 8) & 0xFF for v in lifts]),
             ("lift_y1_lo", [v[4] & 0xFF for v in lifts]),
@@ -468,6 +484,13 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
             ("lift_x2_hi", [(v[5] >> 8) & 0xFF for v in lifts]),
             ("lift_y2_lo", [v[6] & 0xFF for v in lifts]),
             ("lift_y2_hi", [(v[6] >> 8) & 0xFF for v in lifts]),
+            ("ftrig_sector", [v[0] for v in floor_trigs]),
+            ("ftrig_high", [v[1] & 0xFF for v in floor_trigs]),
+            ("ftrig_low", [v[2] & 0xFF for v in floor_trigs]),
+            ("ftrig_x1_hi", [(v[3] >> 8) & 0xFF for v in floor_trigs]),
+            ("ftrig_x2_hi", [(v[4] >> 8) & 0xFF for v in floor_trigs]),
+            ("ftrig_y_lo", [v[5] & 0xFF for v in floor_trigs]),
+            ("ftrig_y_hi", [(v[5] >> 8) & 0xFF for v in floor_trigs]),
             ("exit_use_x_lo", [v[0] & 0xFF for v in exit_uses]),
             ("exit_use_x_hi", [(v[0] >> 8) & 0xFF for v in exit_uses]),
             ("exit_use_y_lo", [v[1] & 0xFF for v in exit_uses]),
@@ -861,6 +884,28 @@ def convert_wad(wadpath, mapname, full=False):
                       scale_height(low_raw), x1, y1, x2, y2))
         break
 
+    floor_trigs = []
+    ftrig_id_of = {}
+    for l in lines:
+        if l[3] != 36:
+            continue
+        targets = [i for i, (_special, tag) in enumerate(m["sector_specials"])
+                   if tag == l[4] and i in kept]
+        if not targets:
+            continue
+        sector = targets[0]
+        # Doom special 36: W1 Lower Floor Turbo to 8 units above highest adjacent floor
+        low_raw = max(m["sectors"][n][0] for n in adj.get(sector, ())) + 8
+        p1, p2 = wverts[l[0]], wverts[l[1]]
+        x1, y1 = s114(*p1)
+        x2, y2 = s114(*p2)
+        ftrig_id_of[sector] = len(doors) + len(lifts) + len(floor_trigs)
+        floor_trigs.append((sec_renum[sector],
+                            scale_height(m["sectors"][sector][0]),
+                            scale_height(low_raw),
+                            min(x1, x2), max(x1, x2), y1))
+        break
+
     exit_uses = []
     for l in lines:
         if l[3] != 11 or l[5] in (0xFFFF, -1):
@@ -936,8 +981,13 @@ def convert_wad(wadpath, mapname, full=False):
         variant_cost = 192 if mc >= 10 else 0       # 16 phases * 12 rows
         if slot_index in {0, 2, 3, 4, 5, 6, 7} and mc >= 11:
             variant_cost += 224                     # 16 phases * 14 rows
-        # Banks 43-59 are reserved for selective half-row variants.
-        if (used_banks + cost <= 43 and
+        if full:
+            # Full E1M1 uses Option C VQ codebook across 28 x 8KB PRG banks:
+            # supports all 32 unique wall textures with zero substitutions.
+            if len(slots) < 32:
+                slots.append({"name": t, "max_class": mc})
+                used_banks += cost
+        elif (used_banks + cost <= 43 and
                 variant_tiles + variant_cost <= 17 * 256 and
                 len(slots) < 16):
             slots.append({"name": t, "max_class": mc})
@@ -1055,11 +1105,20 @@ def convert_wad(wadpath, mapname, full=False):
                                (back if back in lift_id_of else None))
                 if lift_sector is not None:
                     door_id = lift_id_of[lift_sector]
+            if door_id is None and back is not None and blocked:
+                ft_sector = (s["front"] if s["front"] in ftrig_id_of else
+                             (back if back in ftrig_id_of else None))
+                if ft_sector is not None:
+                    door_id = ftrig_id_of[ft_sector]
             door_bits = 0 if door_id is None else (door_id + 1) << 4
-            tex_slot = (slot(s["tex"]) | door_bits |
+            t_hi = slot(s["tex"])
+            t_lo = slot(s["texl"])
+            tex_slot = ((t_hi & 0x0F) | door_bits |
                         (0x80 if blocked else 0))
+            # Carry bit 4 of mid/upper texture in bit 6 of seg[5] (texl)
+            texl_slot = (t_lo & 0x1F) | ((t_hi & 0x10) << 2)
             segs.append((vid(s["p1"]), vid(s["p2"]), s["ulen"], s["u0"],
-                         tex_slot, slot(s["texl"]), sec_renum[s["front"]],
+                         tex_slot, texl_slot, sec_renum[s["front"]],
                          None if back is None else sec_renum[back], vp, vpl))
         subsectors.append((first, len(ss_segs[i]), sec_renum[ss_sector[i]]))
 
@@ -1077,12 +1136,14 @@ def convert_wad(wadpath, mapname, full=False):
     root = root_ref[0]
 
     sectors = []
+    sec_specials = []
     for old in sorted(kept):
         f, c, light = m["sectors"][old]
         fs = scale_height(f)
         cs = scale_height(c)
         lq = max(0, min(3, 3 - (light >> 6)))
         sectors.append((fs, cs, lq))
+        sec_specials.append(m["sector_specials"][old][0])
 
     ppx, ppy = s114(sx, sy)
     pang = round(sang * 65536 / 360) & 0xFFFF
@@ -1092,16 +1153,32 @@ def convert_wad(wadpath, mapname, full=False):
         2011: 5, 2012: 6, 2018: 7, 2007: 8, 2048: 9,
         2008: 10, 2049: 11, 2001: 12, 3001: 13,
     }
+    if full:
+        world_thing_kind.update({
+            9: 14,      # Shotgun Guy (Ultra-Violence)
+            2028: 15,   # Column / Floor Lamp
+            48: 16,     # Tall Techno Pillar
+            35: 17,     # Candelabra
+            15: 18,     # Dead Marine
+            24: 19,     # Pool of Blood & Flesh
+            10: 19,     # Bloody Mess
+            12: 19,     # Bloody Mess 2
+        })
     things = [[] for _ in subsectors]
     for tx, ty, _angle, thing_type, flags in m["things"]:
-        if (flags & 0x10 or not flags & THING_SKILL_FLAG or
-                thing_type not in world_thing_kind):
+        if flags & 0x10 or thing_type not in world_thing_kind:
+            continue
+        if not full and not (flags & THING_SKILL_FLAG):
+            continue
+        skill_bits = flags & 7
+        if not skill_bits:
             continue
         old_ss = point_ss(tx, ty)
         if old_ss not in kept_ss_set or ss_sector[old_ss] not in kept:
             continue
         x, y = s114(tx, ty)
-        things[ss_renum[old_ss]].append((x, y, world_thing_kind[thing_type]))
+        entry = (x, y, world_thing_kind[thing_type], skill_bits) if full else (x, y, world_thing_kind[thing_type])
+        things[ss_renum[old_ss]].append(entry)
 
     # WAD REJECT lump: bit set = sector j not visible from sector i
     def reject(i_new, j_new):
@@ -1112,7 +1189,7 @@ def convert_wad(wadpath, mapname, full=False):
           f"{len(kept_ss)}/{len(ss_segs)} subsectors; textures: {slots}")
     return (verts, segs, nodes, subsectors, sectors, root,
             (ppx, ppy, pang), EYE_WAD, reject, things, doors, door_uses,
-            lifts, exit_uses), \
+            lifts, exit_uses, floor_trigs, sec_specials), \
         {"slots": slots, "sec_tex": [dict(c) for c in sec_tex],
          "sec_floor_flat": [m["sector_flats"][old][0] for old in kept_sorted]}
 

@@ -15,7 +15,7 @@
     .import init_oam_set
     .import show_title
     .import audio_init
-    .import thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind
+    .import thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind, thing_skill
     .import monster_thing_idx, monster_spawn_ss
     .import MAP_THING_COUNT, MONSTER_COUNT
 .endif
@@ -131,13 +131,14 @@ reset:
     cpx #$6A
     bne @clrbuf
 .ifdef E1M1
-    ; Persistent gameplay state occupies the otherwise unused $6A page.
+    ; Persistent gameplay state: clear THING_ACTIVE first, then activate only
+    ; entities whose thing_skill bitmask matches GAME_SKILL (1=Easy, 2=HMP, 4=UV).
     ldx #<(MAX_THINGS / 8 - 1)
-    lda #$FF
+    lda #0
 @activate_things:
     sta THING_ACTIVE,x
     dex
-    bpl @activate_things ; unused tail bits are harmless
+    bpl @activate_things
     lda #50
     sta PL_AMMO
     lda #100
@@ -177,11 +178,26 @@ reset:
     sta PLAYER_PAIN_SOUND_PENDING
     sta DOOR_SOUND_PENDING
     sta EXIT_SOUND_PENDING
+    sta PL_CUR_WEAPON
+    sta OAM_WEAPON_LOADED
+    sta OAM_WEAPON_LOADED+1
+    sta OAM_WEAPON_LOADED+2
+    sta WEAPON_SWITCH_REQ
+    sta SHOT_WEAPON_USED
+    sta SHOTGUN_SOUND_PENDING
+    sta FIREBALL_SOUND_PENDING
+    sta FB_ACTIVE
+    sta FB_ACTIVE+1
+    sta FB_ACTIVE+2
+    sta FB_ACTIVE+3
+    lda #1
+    sta PL_WEAPONS_OWNED    ; start with Pistol owned (bit 0)
+    lda #0
 .ifdef FULL_E1M1
     sta FULL_SEG1_SEEN
     sta FULL_HIGH_VERTEX_SEEN
 .endif
-    ldx #7
+    ldx #<(MAX_THINGS / 8 - 1)
 @clear_exp_sound_bits:
     sta THING_EXP_SOUND_SENT,x
     dex
@@ -197,18 +213,48 @@ reset:
 @init_thing_health:
     cpx #<MAP_THING_COUNT
     bcs @thing_health_done
+    lda thing_skill,x
+    and GAME_SKILL
+    beq @skip_thing_init
+    ; Set active bit for thing X in THING_ACTIVE
+    txa
+    and #7
+    tay
+    lda @bit_tbl,y
+    sta m2_ptr
+    txa
+    lsr
+    lsr
+    lsr
+    tay
+    lda THING_ACTIVE,y
+    ora m2_ptr
+    sta THING_ACTIVE,y
+    ; Assign combat health by kind: Barrel/Zombieman=20, Shotgun Guy=30, Imp=60
     lda thing_kind,x
     cmp #3
-    beq @thing_has_health
+    beq @hp_20
     cmp #4
-    beq @thing_has_health
+    beq @hp_20
+    cmp #14
+    beq @hp_30
     cmp #13
-    bne :+
-@thing_has_health:
+    bne @skip_thing_init
+    lda #60
+    bne @store_hp
+@hp_30:
+    lda #30
+    bne @store_hp
+@hp_20:
     lda #20
+@store_hp:
     sta THING_HEALTH,x
-:   inx
+@skip_thing_init:
+    inx
     bne @init_thing_health
+    beq @thing_health_done
+@bit_tbl:
+    .byte $01, $02, $04, $08, $10, $20, $40, $80
 @thing_health_done:
     ldx #0
 @init_monsters:
@@ -241,12 +287,18 @@ reset:
     jsr audio_init
     ; Seed every weapon-frame page in the two compose-owned sets and the
     ; initial stable display set.
+    lda #HUD_CODE_BANK
+    sta prg8000_sh
+    sta MMC5_PRG_8000
     lda #>OAMA
     jsr init_oam_set
     lda #>OAMB
     jsr init_oam_set
     lda #>OAMC
     jsr init_oam_set
+    lda #$80
+    sta prg8000_sh
+    sta MMC5_PRG_8000
     lda #>OAMA
     sta BUFA_OAM_SET
     lda #>OAMB

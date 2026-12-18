@@ -23,9 +23,9 @@ emu.addEventCallback(function()
   if done then return end
 
   if frames == 100 then
-    -- Barrel 45 is outside the trimmed map and proves the 64-thing payload
-    -- was loaded and initialized rather than the 16-thing test subset.
-    if emu.read(0x6A2D + 45, MT) ~= 20 then
+    -- Distant barrel 81 is outside the trimmed map and proves the full 115-thing
+    -- payload was loaded and initialized rather than the trimmed subset.
+    if emu.read(0x6A2D + 81, MT) ~= 20 then
       return fail("distant full-map things were not initialized")
     end
   elseif frames == 200 then

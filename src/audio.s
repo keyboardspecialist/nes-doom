@@ -302,8 +302,10 @@ audio_sfx:
 @pistol:
     lda PISTOL_SOUND_PENDING
     beq @pain
-    lda #0
-    sta PISTOL_SOUND_PENDING
+    ldx #0
+    stx PISTOL_SOUND_PENDING
+    cmp #2
+    beq @shotgun_sfx
     lda #$1B
     sta $400C
     lda #$04
@@ -311,6 +313,16 @@ audio_sfx:
     lda #$18
     sta $400F
     lda #2
+    bne @pistol_hold
+@shotgun_sfx:
+    lda #$1F            ; loud low-pitched shotgun boom
+    sta $400C
+    lda #$0B
+    sta $400E
+    lda #$38
+    sta $400F
+    lda #10
+@pistol_hold:
     sta NOISE_HOLD
     lda #4
     sta NOISE_OWNER

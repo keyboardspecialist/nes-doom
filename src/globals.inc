@@ -16,7 +16,9 @@ PL_AMMO = $6A04
 PL_HEALTH = $6A05
 PL_ARMOR = $6A06
 PL_ARMOR_TYPE = $6A07
+.ifndef FULL_E1M1
 THING_ACTIVE = $6A08  ; 8-byte active bitset, through $6A0F
+.endif
 FACE_WANT = $6A10
 FACE_SHOWN = $6A11
 FACE_TIMER = $6A12
@@ -35,10 +37,19 @@ WEAPON_FRAME = $6A29
 WEAPON_TIMER = $6A2A
 SHOT_COUNT = $6A2B
 PICKUP_COUNT = $6A2C
+.ifdef FULL_E1M1
+MAX_THINGS = 128
+MAX_MONSTERS = 32
+THING_HEALTH = $6A2D       ; 128 bytes, through $6AAC
+THING_ACTIVE = $7760       ; 16-byte active bitset, through $776F
+THING_EXP_SOUND_SENT = $7770 ; 16-byte bitset, through $777F
+THING_DEATH_AT = $7780     ; 128 bytes, through $77FF
+.else
 MAX_THINGS = 64
 MAX_MONSTERS = 8
 THING_HEALTH = $6A2D       ; 64 bytes, through $6A6C
 THING_DEATH_AT = $6A6D     ; 64 bytes, through $6AAC
+.endif
 SHOT_SEEN = $6AAD
 SHOT_PENDING = $6AAE
 SHOT_TARGET = $6AAF
@@ -49,9 +60,20 @@ BARREL_KILLS = $6AB3
 EXPLOSION_SOUND_PENDING = $6AB4
 BUFA_EXPLOSION_SOUND = $6AB5 ; frame-owned flags, one per compose buffer
 EXPLOSION_RENDER_COUNT = $6AB7
+.ifndef FULL_E1M1
 THING_EXP_SOUND_SENT = $6AB8 ; 8-byte bitset for MAX_THINGS
+.endif
 FULL_SEG1_SEEN = $6AC0
 FULL_HIGH_VERTEX_SEEN = $6AC1
+.ifdef FULL_E1M1
+MONSTER_X_LO = $7960          ; 32 bytes each ($7960-$79FF)
+MONSTER_X_HI = $7980
+MONSTER_Y_LO = $79A0
+MONSTER_Y_HI = $79C0
+MONSTER_SS = $79E0
+MONSTER_LAST_MOVE = $6AC2     ; 32 bytes ($6AC2-$6AE1)
+MONSTER_LAST_ATTACK = $07E0   ; 32 bytes ($07E0-$07FF, linker-reserved above BSS)
+.else
 MONSTER_X_LO = $6AC2          ; 8 bytes each
 MONSTER_X_HI = $6ACA
 MONSTER_Y_LO = $6AD2
@@ -59,6 +81,7 @@ MONSTER_Y_HI = $6ADA
 MONSTER_SS = $6AE2
 MONSTER_LAST_MOVE = $6AEA
 MONSTER_LAST_ATTACK = $6AF2
+.endif
 ENEMY_SOUND_PENDING = $6AFA
 ZOMBIE_KILLS = $6AFB
 ENEMY_ATTACKS = $6AFC
@@ -88,6 +111,17 @@ LIFT_POS = $782F            ; distance below the high floor
 LIFT_PHASE = $7830          ; quarter-speed fractional accumulator
 LIFT_WAIT = $7831
 LIFT_LAST_FRAME = $7832
+FTRIG_STATE = $7833         ; special 36 floor: 0 idle, 1 lowering fast, 2 done
+FTRIG_POS = $7834           ; distance lowered below ftrig_high
+NUKAGE_TIMER = $7835        ; 32-frame accumulator for nukage -5% ticks
+LIGHT_PHASE = $7836         ; frame counter for blinking/glowing sector lights
+SECRET_FOUND_MASK = $7837   ; bitmask of discovered secret sectors
+SECRET_COUNT = $7838        ; count of discovered secrets
+PL_WEAPONS_OWNED = $7839    ; bit0=pistol, bit1=shotgun
+PL_CUR_WEAPON = $783A       ; 0=pistol, 1=shotgun
+OAM_WEAPON_LOADED = $783B   ; 3 bytes ($783B-$783D): weapon loaded in OAMA/B/C
+SHOTGUN_SOUND_PENDING = $783E
+FIREBALL_SOUND_PENDING = $783F
 
 ; Per-frame 128-entry unified camera-space vertex transform + lazy projection
 ; cache in free WRAM Bank 0 ($7880-$78FF, $7A00-$7EFF, $7F80-$7FFF = 1,536 B).
@@ -95,6 +129,23 @@ LIFT_LAST_FRAME = $7832
 ; Main-thread only; XC_STAMP cleared on cold boot and vang_gen wrap.
 ; XC_FLAGS bits: 7=proj_valid, 6=in_front (tz>=WALL_NEAR), 5=off_left, 4=off_right, 3=near256.
 BBOX_REG_CULL = $7840       ; 9 bytes ($7840-$7848): bbox_cull region FOV flags
+MAX_FIREBALLS = 4
+FB_ACTIVE = $784C           ; 4 bytes ($784C-$784F): active Imp fireballs
+FB_X_LO = $7850             ; 4 bytes
+FB_X_HI = $7854             ; 4 bytes
+FB_Y_LO = $7858             ; 4 bytes
+FB_Y_HI = $785C             ; 4 bytes
+FB_VX = $7860               ; 4 bytes: signed velocity/tick
+FB_VY = $7864               ; 4 bytes
+FB_SS = $7868               ; 4 bytes: current BSP subsector
+FB_AGE = $786C              ; 4 bytes: TTL counter
+FB_LAST_FRAME = $7870
+FB_RENDER_SLOT = $7871
+WEAPON_SWITCH_REQ = $7872   ; Select edge latched by NMI
+SHOT_WEAPON_USED = $7873    ; weapon that fired the pending shot
+GAME_SKILL = $7874          ; skill bitmask: 1=Easy, 2=HMP (default), 4=UV
+GAME_SKILL_IDX = $7875      ; 0=Easy, 1=HMP, 2=UV
+SECTOR_LIGHT_RT = $7F20     ; 96 bytes ($7F20-$7F7F): mutable sector light 0..3
 XC_CX_HI  = $7880           ; 128B: cached projected screen column cx (hi)
 XC_STAMP  = $7A00           ; 128B: generation stamp (vang_gen)
 XC_TAG    = $7A80           ; 128B: unique tag = (v_lo & $80) | v_hi
@@ -125,7 +176,8 @@ DOOR_CODE_BANK = $8D
 EDGE_CODE_BANK = $9E    ; PRG1E at $A000: multi-row diagonal edge tracer
 HUD_CODE_BANK = $89
 PVS_INDEX_BANK = $8A    ; PRG0A at $A000: precomputed subsector PVS index + PVS0
-CB_BANK_BASE = $90          ; PRG10..PRG19: Option C VQ codebook (10 x 8KB at $A000)
+CB_BANK_BASE = $90          ; PRG10..PRG1D: Option C VQ codebook (textures 0..15, 14 x 8KB at $A000)
+CB_BANK_BASE2 = $A1         ; PRG21..PRG2E: Option C VQ codebook (textures 16..31, 14 x 8KB at $A000)
 
 ; Screen split: view rows 0-19 (lines 0-159), status bar rows 20-24 (lines
 ; 160-199), letterbox lines 200-240. A column costs ~410 cycles including
@@ -168,8 +220,8 @@ FLAT_BANK        = 60   ; Flats, portal slivers, and 10-level floor / 4-level ce
 FLOOR_GRAD_BASE  = 149  ; FLAT_BANK tiles 149..158 (10 smooth Bayer floor levels)
 CEIL_GRAD_BASE   = 159  ; FLAT_BANK tiles 159..162 (4 Bayer ceiling levels)
 SPRITE_CHR_PAGE = 256 ; first of eight 1KB 8x16 sprite pages
-WORLD_SPRITE_PAGE_COUNT = 6
-WEAPON_SPRITE_PAGE_FIRST = 6
+WORLD_SPRITE_PAGE_COUNT = 7
+WEAPON_SPRITE_PAGE_FIRST = 7
 HUD_CHR_WINDOW = 1  ; line-160 split: low ExAttr bank 61 -> physical bank 125
 HUD_FACE_BANK = 63  ; window 1 -> physical bank 127
 TITLE_CHR_WINDOW = 2 ; title banks 128-130, selected before gameplay starts

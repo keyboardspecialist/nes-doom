@@ -9,7 +9,8 @@
 
 .ifdef E1M1
 .import find_subsector, move_blocked, move_blocked_leaf, move_leaf, move_radius
-.import monster_thing_idx, MONSTER_COUNT
+.import monster_thing_idx, MONSTER_COUNT, thing_kind
+.import spawn_fireball
 
 .segment "BSS"
 enemy_slot:    .res 1
@@ -108,6 +109,13 @@ update_enemies:
     inc ENEMY_ATTACKS
     lda #1
     sta ENEMY_SOUND_PENDING
+    ldy enemy_thing
+    lda thing_kind,y
+    cmp #13                 ; Imp -> launch visible fireball projectile!
+    bne @hitscan_attack
+    jsr spawn_fireball
+    jmp @next
+@hitscan_attack:
     jsr advance_enemy_rng
     and #1
     bne :+
@@ -121,6 +129,17 @@ update_enemies:
     tax
     lda enemy_damage_table,x
     sta enemy_damage
+    ldy enemy_thing
+    lda thing_kind,y
+    cmp #14                 ; Shotgun Guy: heavier 3-pellet spread blast (+6 dmg)
+    bne @have_edmg
+    lda enemy_damage
+    clc
+    adc #6
+    sta enemy_damage
+    lda #2
+    sta PISTOL_SOUND_PENDING ; heavy shotgun report
+@have_edmg:
 
     lda PL_ARMOR
     beq @apply_damage

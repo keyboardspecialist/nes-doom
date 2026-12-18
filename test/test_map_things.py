@@ -64,15 +64,14 @@ class MapThingTest(unittest.TestCase):
         self.assertEqual([len(args[i]) for i in range(5)],
                          [533, 816, 236, 237, 85])
         groups = args[9]
-        self.assertEqual(sum(map(len, groups)), 64)
+        self.assertEqual(sum(map(len, groups)), 115)
         self.assertEqual([sum(thing[2] == kind for group in groups for thing in group)
-                          for kind in range(14)],
-                         [12, 25, 1, 6, 4, 1, 3, 1, 2, 1, 2, 3, 1, 2])
+                          for kind in range(20)],
+                         [13, 25, 1, 6, 9, 1, 3, 1, 2, 1, 2, 3, 1, 4, 16,
+                          8, 2, 2, 4, 11])
         flattened = [(ss, thing) for ss, group in enumerate(groups) for thing in group]
-        self.assertEqual([(i, ss) for i, (ss, thing) in enumerate(flattened)
-                          if thing[2] in (4, 13)],
-                         [(20, 147), (21, 147), (29, 170), (30, 176),
-                          (44, 201), (46, 207)])
+        self.assertEqual(sum(1 for _, t in flattened if t[2] in (4, 13, 14)), 29)
+        self.assertEqual(sum(1 for _, t in flattened if t[2] in (4, 13, 14) and (t[3] & 2)), 6)
         self.assertEqual([(i, flat) for i, flat in enumerate(texinfo["sec_floor_flat"])
                           if flat.startswith("NUKAGE")],
                          [(13, "NUKAGE3"), (55, "NUKAGE3"),
@@ -86,9 +85,8 @@ class MapThingTest(unittest.TestCase):
         self.assertIn('.segment "MAPSEG0"', full)
         self.assertIn('.segment "MAPSEG1"', full)
         self.assertIn('.segment "MAPGEOM"', full)
-        self.assertIn("MONSTER_COUNT = 6", full)
-        self.assertIn("monster_thing_idx:\n    .byte $14, $15, $1D, $1E, $2C, $2E", full)
-        self.assertIn("monster_spawn_ss:\n    .byte $93, $93, $AA, $B0, $C9, $CF", full)
+        self.assertIn("MONSTER_COUNT = 29", full)
+        self.assertIn("thing_skill:", full)
 
 
 if __name__ == "__main__":

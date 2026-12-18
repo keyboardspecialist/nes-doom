@@ -3,14 +3,16 @@
 .export ss_first_lo, ss_first_hi, ss_count, ss_sector
 .export ss_bx1, ss_by1, ss_bx2, ss_by2
 .export ss_thing_first, ss_thing_count
-.export thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind
+.export thing_x_lo, thing_x_hi, thing_y_lo, thing_y_hi, thing_kind, thing_skill
 .export monster_thing_idx, monster_spawn_ss
-.export sec_floor, sec_ceil, sec_light
+.export sec_floor, sec_ceil, sec_light, sec_special
 .export door_sector, door_closed, door_open
 .export door_use_x_lo, door_use_x_hi, door_use_y_lo, door_use_y_hi, door_use_id
 .export lift_sector, lift_high, lift_low
 .export lift_x1_lo, lift_x1_hi, lift_y1_lo, lift_y1_hi
 .export lift_x2_lo, lift_x2_hi, lift_y2_lo, lift_y2_hi
+.export ftrig_sector, ftrig_high, ftrig_low
+.export ftrig_x1_hi, ftrig_x2_hi, ftrig_y_lo, ftrig_y_hi
 .export exit_use_x_lo, exit_use_x_hi, exit_use_y_lo, exit_use_y_hi
 .export MAP_ROOT_NODE : absolute
 MAP_ROOT_NODE = 0
@@ -38,6 +40,8 @@ DOOR_COUNT = 0
 DOOR_USE_COUNT = 0
 .export LIFT_COUNT : absolute
 LIFT_COUNT = 0
+.export FLOOR_TRIG_COUNT : absolute
+FLOOR_TRIG_COUNT = 0
 .export EXIT_USE_COUNT : absolute
 EXIT_USE_COUNT = 0
 .export REJECT_ROWB : absolute
@@ -113,6 +117,8 @@ thing_y_hi:
     ; empty
 thing_kind:
     ; empty
+thing_skill:
+    ; empty
 monster_thing_idx:
     ; empty
 monster_spawn_ss:
@@ -123,6 +129,8 @@ sec_ceil:
     .byte $80, $60, $80
 sec_light:
     .byte $00, $02, $01
+sec_special:
+    .byte $00, $00, $00
 door_sector:
     ; empty
 door_closed:
@@ -160,6 +168,20 @@ lift_x2_hi:
 lift_y2_lo:
     ; empty
 lift_y2_hi:
+    ; empty
+ftrig_sector:
+    ; empty
+ftrig_high:
+    ; empty
+ftrig_low:
+    ; empty
+ftrig_x1_hi:
+    ; empty
+ftrig_x2_hi:
+    ; empty
+ftrig_y_lo:
+    ; empty
+ftrig_y_hi:
     ; empty
 exit_use_x_lo:
     ; empty
