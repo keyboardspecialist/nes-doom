@@ -94,6 +94,9 @@ emu.addEventCallback(function()
 
   elseif state == "wall_pursuit" then
     emu.write(0x6AF2, emu.read(0x00, MT), MT)
+    if frames - stateAt >= 185 then
+      emu.write(0x6AEA, emu.read(0x00, MT), MT) -- let any active move_enemy finish before teleport
+    end
     if frames - stateAt == 200 then
       local monsterY = emu.read(0x6AD2, MT) + 256 * emu.read(0x6ADA, MT)
       if monsterY >= 0x3E1A then return fail("enemy did not pursue player") end

@@ -3394,6 +3394,14 @@ do_seg:
     beq @unclipped_fast
     jmp @near256_path
 @unclipped_fast:
+    ; Instant opposite-sign camera-space backface reject (14 cyc vs 900 cyc proj):
+    ; If tx1 >= 0 (right of center) and tx2 < 0 (left of center), tx1*tz2 - tx2*tz1 > 0.
+    lda XC_TX_HI,y          ; Y = seg_a1 (v1)
+    bmi @uf_proj
+    lda XC_TX_HI,x          ; X = seg_a2 (v2)
+    bpl @uf_proj
+    rts
+@uf_proj:
     ; Fast path (>95% of surviving segs): both tz >= 256 (outside recipf clamp,
     ; no near clip needed). Lazily project via 128-entry WRAM cache.
     lda XC_FLAGS,x          ; X = seg_a2 (v2)

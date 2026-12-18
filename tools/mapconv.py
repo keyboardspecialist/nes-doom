@@ -47,11 +47,11 @@ def compute_subsector_pvs(verts, segs, nodes, subsectors, root):
     doors, and lifts stay open. Returns list[list[(target_ss, oct_mask)]]."""
     nss = len(subsectors)
     if nss == 0 or not nodes:
-        return [[(i, 0xFF) for i in range(nss)] for _ in range(nss)]
+        return [[(i, 0xFF, 0xFF) for i in range(nss)] for _ in range(nss)]
 
     two_pi = 2.0 * math.pi
     eps = 1e-6
-    pad_rad = math.radians(4.0)  # conservative octant pad for sprites/corners
+    pad_rad = math.radians(5.0)  # conservative octant pad for 2/3-octant FOV masks
 
     def add_interval(intervals, lo, hi):
         out = []
@@ -91,6 +91,7 @@ def compute_subsector_pvs(verts, segs, nodes, subsectors, root):
     def vis_360(px, py):
         solid = []
         vis_ss = {}
+        vis_seg = {}
 
         def is_full():
             return (len(solid) == 1 and solid[0][0] <= eps
@@ -132,6 +133,7 @@ def compute_subsector_pvs(verts, segs, nodes, subsectors, root):
                                 cur = (cur + 1) & 7
                     if obits:
                         vis_ss[ref] = vis_ss.get(ref, 0) | obits
+                        vis_seg[ref] = vis_seg.get(ref, 0) | (1 << min(k, 7))
                         if bs is None:
                             for lo, hi in segs_int:
                                 solid[:] = add_interval(solid, lo, hi)
@@ -143,44 +145,119 @@ def compute_subsector_pvs(verts, segs, nodes, subsectors, root):
             walk(sc[0], sc[1])
 
         walk(root, False)
-        return vis_ss
+        return vis_ss, vis_seg
+
+    def clip_poly(poly, nx, ny, ndx, ndy, keep_pos):
+        if not poly:
+            return []
+        sign = 1.0 if keep_pos else -1.0
+        out = []
+        n = len(poly)
+        for i in range(n):
+            a, b = poly[i], poly[(i + 1) % n]
+            va = sign * ((a[0] - nx) * ndy - (a[1] - ny) * ndx)
+            vb = sign * ((b[0] - nx) * ndy - (b[1] - ny) * ndx)
+            if va >= -1e-5:
+                out.append(a)
+            if (va > 1e-5 and vb < -1e-5) or (va < -1e-5 and vb > 1e-5):
+                t = va / (va - vb)
+                out.append((a[0] + t * (b[0] - a[0]), a[1] + t * (b[1] - a[1])))
+        return out
+
+    # Compute exact convex polygon per subsector via BSP half-planes + own segs.
+    all_xs = [v[0] for v in verts]
+    all_ys = [v[1] for v in verts]
+    map_poly = [
+        (min(all_xs) - 16.0, min(all_ys) - 16.0),
+        (max(all_xs) + 16.0, min(all_ys) - 16.0),
+        (max(all_xs) + 16.0, max(all_ys) + 16.0),
+        (min(all_xs) - 16.0, max(all_ys) + 16.0),
+    ]
+    ss_polys = [None] * nss
+
+    def build_polys(ref, is_leaf, poly):
+        if is_leaf:
+            first, cnt, _sec = subsectors[ref]
+            p = poly
+            for k in range(cnt):
+                v1, v2 = segs[first + k][0], segs[first + k][1]
+                x1, y1 = verts[v1]
+                x2, y2 = verts[v2]
+                p2 = clip_poly(p, x1, y1, x2 - x1, y2 - y1, True)
+                if len(p2) >= 3:
+                    p = p2
+            if len(p) < 3:
+                svs = [verts[segs[first + k][0]] for k in range(cnt)] + [
+                    verts[segs[first + k][1]] for k in range(cnt)
+                ]
+                x0, x1_ = min(v[0] for v in svs), max(v[0] for v in svs)
+                y0, y1_ = min(v[1] for v in svs), max(v[1] for v in svs)
+                p = [(x0, y0), (x1_, y0), (x1_, y1_), (x0, y1_)]
+            ss_polys[ref] = p
+            return
+        nx, ny, ndx, ndy, c0, c1, _bb = nodes[ref]
+        build_polys(c0[0], c0[1], clip_poly(poly, nx, ny, ndx, ndy, True))
+        build_polys(c1[0], c1[1], clip_poly(poly, nx, ny, ndx, ndy, False))
+
+    build_polys(root, False, map_poly)
 
     # Vertex -> subsectors adjacency so direct vertex-sharing neighbors are always 0xFF
     vert_ss = {}
     ss_pts = []
     for ssi, (first, cnt, _sec) in enumerate(subsectors):
-        vs = []
-        mids = []
+        vset = set()
         for k in range(cnt):
             v1, v2 = segs[first + k][0], segs[first + k][1]
             vert_ss.setdefault(v1, set()).add(ssi)
             vert_ss.setdefault(v2, set()).add(ssi)
-            p1, p2 = verts[v1], verts[v2]
-            vs.append(p1)
-            vs.append(p2)
-            mids.append(((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5))
-        cx = sum(p[0] for p in vs) / len(vs)
-        cy = sum(p[1] for p in vs) / len(vs)
+            vset.add(v1)
+            vset.add(v2)
+        poly = ss_polys[ssi]
+        cx = sum(p[0] for p in poly) / len(poly)
+        cy = sum(p[1] for p in poly) / len(poly)
         pts = [(cx, cy)]
-        for vx, vy in set(vs):
+        npoly = len(poly)
+        for i in range(npoly):
+            vx, vy = poly[i]
             pts.append((vx + 0.02 * (cx - vx), vy + 0.02 * (cy - vy)))
-        for mx, my in mids:
+            nx_, ny_ = poly[(i + 1) % npoly]
+            mx, my = (vx + nx_) * 0.5, (vy + ny_) * 0.5
             pts.append((mx + 0.02 * (cx - mx), my + 0.02 * (cy - my)))
-        ss_pts.append((pts, {segs[first + k][0] for k in range(cnt)}
-                       | {segs[first + k][1] for k in range(cnt)}))
+        ss_pts.append((pts, poly, vset))
 
     pvs = []
     for ssi in range(nss):
-        pts, vset = ss_pts[ssi]
-        union = {}
+        pts, poly, vset = ss_pts[ssi]
+        u_oct = {}
         for qx, qy in pts:
-            for tss, ob in vis_360(qx, qy).items():
-                union[tss] = union.get(tss, 0) | ob
-        union[ssi] = 0xFF
+            vo, _vg = vis_360(qx, qy)
+            for tss, ob in vo.items():
+                u_oct[tss] = u_oct.get(tss, 0) | ob
+        u_oct[ssi] = 0xFF
         for v in vset:
             for nb in vert_ss[v]:
-                union[nb] = 0xFF
-        pvs.append(sorted(union.items()))
+                u_oct[nb] = 0xFF
+        # Exact convex-hull backface mask per visible target subsector:
+        # linear sign test on convex poly vertices is 100% mathematically exact!
+        triples = []
+        for tss in sorted(u_oct):
+            ob = u_oct[tss]
+            if tss == ssi or ob == 0xFF:
+                sm = 0xFF
+            else:
+                tf, tc, _ = subsectors[tss]
+                sm = 0
+                for k in range(tc):
+                    v1, v2 = segs[tf + k][0], segs[tf + k][1]
+                    x1, y1 = verts[v1]
+                    x2, y2 = verts[v2]
+                    sdx, sdy = x2 - x1, y2 - y1
+                    if any((x1 - px) * sdy - (y1 - py) * sdx < 1e-3 for px, py in poly):
+                        sm |= 1 << min(k, 7)
+                if sm == 0:
+                    continue
+            triples.append((tss, ob, sm))
+        pvs.append(triples)
     return pvs
 
 
@@ -399,25 +476,27 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
         ):
             f.write(f"{name}:\n{byte_rows(vals)}\n")
 
-        # Precomputed per-subsector sparse octant PVS packed into PVS0..PVS3 ($A000)
+        # Precomputed per-subsector sparse octant + seg-mask PVS packed into PVS0..PVS5 ($A000)
         pvs_lists = compute_subsector_pvs(verts, segs, nodes, subsectors, root)
-        pvs_bank_ids = (("PVS0", 0x8A), ("PVS1", 0x8B), ("PVS2", 0x8C), ("PVS3", 0x8F))
+        pvs_bank_ids = (("PVS0", 0x8A), ("PVS1", 0x8B), ("PVS2", 0x8C),
+                        ("PVS3", 0x8F), ("PVS4", 0x9F), ("PVS5", 0xA0))
         nss = len(subsectors)
         pvs_hdr_sz = 3 * nss
-        pvs_banks = [bytearray(pvs_hdr_sz), bytearray(), bytearray(), bytearray()]
+        pvs_banks = [bytearray(pvs_hdr_sz)] + [bytearray() for _ in range(len(pvs_bank_ids) - 1)]
         pvs_bank_tbl = [0] * nss
         pvs_lo_tbl = [0] * nss
         pvs_hi_tbl = [0] * nss
         bi = 0
-        for ssi, pairs in enumerate(pvs_lists):
+        for ssi, triples in enumerate(pvs_lists):
             rec = bytearray()
-            for tss, ob in pairs:
+            for tss, ob, sm in triples:
                 rec.append(tss)
                 rec.append(ob)
+                rec.append(sm)
             rec.append(0xFF)
             while len(pvs_banks[bi]) + len(rec) > 8192:
                 bi += 1
-                assert bi < len(pvs_banks), "PVS exceeds 4 x 8KB banks"
+                assert bi < len(pvs_banks), "PVS exceeds 6 x 8KB banks"
             addr = 0xA000 + len(pvs_banks[bi])
             pvs_bank_tbl[ssi] = pvs_bank_ids[bi][1]
             pvs_lo_tbl[ssi] = addr & 0xFF

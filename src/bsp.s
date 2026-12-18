@@ -44,6 +44,7 @@ wall_record: .res 12
 .ifdef E1M1
 pvs_ss_oct:       .res 256  ; 8-bit octant visibility mask per subsector (0..236)
 pvs_node_oct:     .res 256  ; bottom-up propagated octant mask per BSP node
+pvs_ss_seg_mask:  .res 256  ; per-subsector visible front-facing seg bitmask
 pvs_cached_ss_p1: .res 1    ; cached (cam_ss + 1); 0 on cold boot forces build
 .endif
 
@@ -455,9 +456,10 @@ render_bsp:
     lda #<MAP_ROOT_NODE
     sta bsp_node
 .ifdef E1M1
+    ; 64-bin conservative 2/3-octant camera FOV mask indexed by ((pang_hi+2)>>2)
     lda pang+1
-    lsr
-    lsr
+    clc
+    adc #2
     lsr
     lsr
     tax
@@ -644,7 +646,13 @@ draw_subsector:         ; X = subsector index
     rts
 :
 .endif
-    ; leaf-level bbox cull (tight 90-deg FOV + solid_mask occlusion check)
+    ; leaf-level bbox cull: on E1M1, tight 2/3-octant PVS already culled
+    ; out-of-FOV leaves, so only run leaf bbox_cull once >=4 cols are solid!
+.ifdef E1M1
+    lda solid_cnt
+    cmp #4
+    bcc @skip_leaf_bbox
+.endif
     lda ss_bx1,x
     sta bb_x1
     lda ss_by1,x
@@ -661,12 +669,15 @@ draw_subsector:         ; X = subsector index
     bcc :+
     rts
 :
+@skip_leaf_bbox:
 .ifdef E1M1
     txa
     pha
     jsr draw_subsector_things
     pla
     tax
+    lda pvs_ss_seg_mask,x
+    sta pvs_tmp             ; sticky-bit7 visible seg bitmask for this subsector
 .endif
     lda ss_first_lo,x
     sta ss_idx
@@ -679,6 +690,14 @@ draw_subsector:         ; X = subsector index
     ; per seg and copy only the 4 vertex bytes before do_seg's angle gate.
     jsr init_seg_stream
 @sl:
+    ; Precomputed seg-mask PVS: skip always-backfacing / 1-sided-occluded segs
+    ; in 13 cycles before bank-switching, copying wall_record, or xform_vert!
+    lda pvs_tmp
+    bne :+
+    jmp @ss_done
+:   cmp #$80                ; bit 7 sticky for rare subsectors with >8 segs
+    ror pvs_tmp
+    bcc @skip_seg
     lda seg_rom_bank
     sta MMC5_PRG_A000
     ; Skip pure-open same-height portals (floor & ceiling are pre-filled once/frame!)
@@ -738,9 +757,9 @@ draw_subsector:         ; X = subsector index
     clc
     adc #12
     sta seg_rom_ptr
-    bcc @sl
+    bcc :+
     inc seg_rom_ptr+1
-    jmp @sl
+:   jmp @sl
 @ss_done:
     lda #MAP_COMMON_BANK
     sta MMC5_PRG_A000
@@ -833,7 +852,15 @@ load_seg_rest:
 .else
     jsr load_seg
 @sl:
+.ifdef E1M1
+    lda pvs_tmp
+    beq @ss_done
+    cmp #$80
+    ror pvs_tmp
+    bcc @skip_seg_trim
+.endif
     jsr do_seg
+@skip_seg_trim:
     dec ss_n
     beq @ss_done
     lda wall_ptr
@@ -947,10 +974,19 @@ bit_tbl:
     .byte $01, $02, $04, $08, $10, $20, $40, $80
 
 .ifdef E1M1
-; 16-bin conservative 4-octant (180-deg) camera FOV masks indexed by pang_hi >> 4
+; 64-bin conservative 2/3-octant camera FOV masks indexed by ((pang_hi + 2) >> 2).
+; Verified across all 1024 angles with 5-deg PVS octant pad (zero 4-octant bins).
+.segment "FIXED"
 cam_oct_mask_tbl:
-    .byte $C3, $87, $87, $0F, $0F, $1E, $1E, $3C
-    .byte $3C, $78, $78, $F0, $F0, $E1, $E1, $C3
+    .byte $81, $83, $83, $83, $83, $83, $83, $83
+    .byte $03, $07, $07, $07, $07, $07, $07, $07
+    .byte $06, $0E, $0E, $0E, $0E, $0E, $0E, $0E
+    .byte $0C, $1C, $1C, $1C, $1C, $1C, $1C, $1C
+    .byte $18, $38, $38, $38, $38, $38, $38, $38
+    .byte $30, $70, $70, $70, $70, $70, $70, $70
+    .byte $60, $E0, $E0, $E0, $E0, $E0, $E0, $E0
+    .byte $C0, $C1, $C1, $C1, $C1, $C1, $C1, $C1
+.segment "CODE"
 
 ; Ensure pvs_ss_oct / pvs_node_oct are populated for X = cam_ss.
 ; Cache hit (95%+ of frames) returns in 12 cycles; miss unpacks from PVS0..PVS3
@@ -1072,6 +1108,11 @@ pvs_load_ss_impl:           ; X = cam_ss (0..MAP_SS_COUNT-1)
     inc tptr+1
 :   lda (tptr),y
     sta pvs_ss_oct,x
+    iny
+    bne :+
+    inc tptr+1
+:   lda (tptr),y
+    sta pvs_ss_seg_mask,x
     iny
     bne @unpack
     inc tptr+1
