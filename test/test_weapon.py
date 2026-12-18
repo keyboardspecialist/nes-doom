@@ -351,8 +351,9 @@ class SpriteTest(unittest.TestCase):
         lut01 = source.index('.segment "LUT01"')
         fixed = source.index('.segment "FIXED"')
         title_segment = source.index('.segment "TITLE"')
-        self.assertLess(lut00, source.index("hud_glyph_top:"))
-        self.assertLess(source.index("hud_glyph_bottom:"), lut01)
+        self.assertLess(fixed, source.index("hud_palettes:"))
+        self.assertLess(fixed, source.index("hud_glyph_top:"))
+        self.assertLess(source.index("hud_glyph_bottom:"), title_segment)
         self.assertLess(lut01, source.index("sprite_palettes:"))
         self.assertLess(source.index("world_sprite_attr:"), fixed)
         for symbol in ("barrel_exp_meta_first", "barrel_exp_meta_count",
