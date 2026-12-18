@@ -103,17 +103,21 @@ def main():
             ge_masks[b][c] = (ge_bits >> (8 * b)) & 0xFF
             le_masks[b][c] = (le_bits >> (8 * b)) & 0xFF
 
-    # Option A+ floor & ceiling Bayer gradient LUTs: [seg_light*20 + row]
+    # Option C floor & ceiling Bayer gradient LUTs: [seg_light*20 + row]
+    # Unify light_i=0 and light_i=1 so diagonal open-portal sector light boundaries
+    # on E1M1 floors/ceilings never stair-step in 8x8 tile blocks; walls still keep
+    # full per-sector light + dir_bias + distance fog.
     # Matches FLOOR_GRAD_BASE=149 (10 levels: 149..158), CEIL_NT=4, CEIL_GRAD_BASE=159
     floor_grad_lut = []
-    ceil_grad_base = [3, 2, 2, 1, 1] + [0] * 15
+    ceil_grad_base = [3, 2, 1] + [0] * 17
     ceil_tiles = [4, 160, 161, 162]
     ceil_grad_lut = []
     for light_i in range(4):
+        eff_light = max(0, light_i - 1)
         for row in range(20):
-            fl_lvl = max(0, min(9, max(0, row - 10) - light_i))
+            fl_lvl = max(0, min(9, max(0, row - 10) - eff_light))
             floor_grad_lut.append(149 + fl_lvl)
-            ce_lvl = max(0, ceil_grad_base[row] - light_i)
+            ce_lvl = max(0, ceil_grad_base[row] - eff_light)
             ceil_grad_lut.append(ceil_tiles[ce_lvl])
 
     # Vertical texture step table: vstep_tbl[span] = min(255, round(256 / span))

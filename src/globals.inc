@@ -111,7 +111,11 @@ XC_FRAC   = $7F80           ; 128B: cached 1/8-column projection fraction (0..7)
 ; Pusher code banks (PRG02/PRG03 mapped at $8000 via $5114; bit7 = ROM)
 PUSH_BANK_A = $82
 PUSH_BANK_B = $83
-PUSH_JMP    = $8000     ; 32 x 3-byte JMP dispatch at the start of each pusher bank
+PUSH_JMP    = $8000     ; non-E1M1: 32 x 3-byte JMP dispatch
+PUSH_EX_LO  = $8000     ; E1M1 30 FPS split pusher: unrolled 16 even ExRAM cols
+PUSH_EX_HI  = $8003     ; E1M1: unrolled 16 odd ExRAM cols
+PUSH_NT_LO  = $8006     ; E1M1: unrolled 16 even NT cols
+PUSH_NT_HI  = $8009     ; E1M1: unrolled 16 odd NT cols
 
 MAP_COMMON_BANK = $81   ; $A000 window in the untrimmed E1M1 build
 MAP_SEG0_BANK = $84
@@ -120,6 +124,7 @@ MAP_GEOM_BANK = $86
 DOOR_CODE_BANK = $8D
 EDGE_CODE_BANK = $9E    ; PRG1E at $A000: multi-row diagonal edge tracer
 HUD_CODE_BANK = $89
+PVS_INDEX_BANK = $8A    ; PRG0A at $A000: precomputed subsector PVS index + PVS0
 CB_BANK_BASE = $90          ; PRG10..PRG19: Option C VQ codebook (10 x 8KB at $A000)
 
 ; Screen split: view rows 0-19 (lines 0-159), status bar rows 20-24 (lines
@@ -155,10 +160,11 @@ PF_CLIP   = 36      ; angle-gate clip half-angle: 32 (45 deg) + atan slack;
 SLOPE_TOP_BANK   = 0    ; Bayer sloped wall-to-black-ceiling silhouette + bevel
 SLOPE_BOT_COOL_0 = 1    ; Banks 1..8: exact floor-matched cool wall-to-floor
 SLOPE_BOT_WARM   = 9    ; Warm wall-to-floor dark AO contact-shadow silhouette
-SLOPE_TOP_NEAR   = 10   ; Cool wall-to-dithered-ceiling silhouette (rows 0..4)
+SLOPE_TOP_NEAR_1 = 10   ; Cool wall-to-dithered-ceiling silhouette (row 2, ceil lvl 1)
+SLOPE_TOP_NEAR_2 = 62   ; Cool wall-to-dithered-ceiling silhouette (row 1, ceil lvl 2)
+SLOPE_TOP_NEAR_3 = 63   ; Cool wall-to-dithered-ceiling silhouette (row 0, ceil lvl 3)
 VQ_CHR_BASE      = 11   ; Banks 11..59: Option C BX3D VQ codebook (12,544 tiles)
 FLAT_BANK        = 60   ; Flats, portal slivers, and 10-level floor / 4-level ceil
-EDGE_BANK        = 62   ; Legacy sloped silhouette tiles (HUD sits at 61)
 FLOOR_GRAD_BASE  = 149  ; FLAT_BANK tiles 149..158 (10 smooth Bayer floor levels)
 CEIL_GRAD_BASE   = 159  ; FLAT_BANK tiles 159..162 (4 Bayer ceiling levels)
 SPRITE_CHR_PAGE = 256 ; first of eight 1KB 8x16 sprite pages

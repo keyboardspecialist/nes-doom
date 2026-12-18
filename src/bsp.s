@@ -25,6 +25,12 @@
 .import ss_first_lo, ss_first_hi, ss_count, ss_sector
 .import ss_bx1, ss_by1, ss_bx2, ss_by2
 .import MAP_ROOT_NODE, REJECT_ROWB, reject_tbl
+.ifdef E1M1
+.import MAP_NODE_COUNT, pvs_bank, pvs_ptr_lo, pvs_ptr_hi
+.export pvs_ensure_ss, prefill_back_buf
+cam_oct_mask = rj_ptr
+pvs_tmp      = rj_ptr+1
+.endif
 .export render_bsp, find_sector, find_subsector, load_seg, ceil_clip, floor_clip
 .export range_open
 
@@ -34,6 +40,11 @@ floor_clip: .res 32
 bsp_stack:  .res 64         ; 32 entries x (idx, isleaf)
 .ifdef FULL_E1M1
 wall_record: .res 12
+.endif
+.ifdef E1M1
+pvs_ss_oct:       .res 256  ; 8-bit octant visibility mask per subsector (0..236)
+pvs_node_oct:     .res 256  ; bottom-up propagated octant mask per BSP node
+pvs_cached_ss_p1: .res 1    ; cached (cam_ss + 1); 0 on cold boot forces build
 .endif
 
 .segment "CODE"
@@ -443,11 +454,101 @@ render_bsp:
     sta open_mask+3
     lda #<MAP_ROOT_NODE
     sta bsp_node
+.ifdef E1M1
+    lda pang+1
+    lsr
+    lsr
+    lsr
+    lsr
+    tax
+    lda cam_oct_mask_tbl,x
+    sta cam_oct_mask
+.endif
 @walk:
     lda bsp_leaf
     beq @node
     jmp @leaf
 @node:
+.ifdef E1M1
+    ; Precomputed subsector-octant PVS: instant 9-cycle subtree reject!
+    ldx bsp_node
+    lda pvs_node_oct,x
+    and cam_oct_mask
+    bne :+
+    jmp @pop
+:   jsr bsp_node_ptr
+    ; Check both children against PVS before node_side (200 cyc).
+    ; If only one child is PVS-visible in this octant, descend directly!
+    ldy #8
+    lda (tptr),y            ; c0_idx
+    tax
+    iny
+    lda (tptr),y            ; c0_isleaf
+    beq @pvs_c0_n
+    lda pvs_ss_oct,x
+    jmp @pvs_c0_m
+@pvs_c0_n:
+    lda pvs_node_oct,x
+@pvs_c0_m:
+    and cam_oct_mask
+    sta pvs_tmp             ; nonzero iff c0 visible
+    ldy #10
+    lda (tptr),y            ; c1_idx
+    tax
+    iny
+    lda (tptr),y            ; c1_isleaf
+    beq @pvs_c1_n
+    lda pvs_ss_oct,x
+    jmp @pvs_c1_m
+@pvs_c1_n:
+    lda pvs_node_oct,x
+@pvs_c1_m:
+    and cam_oct_mask
+    beq @pvs_only_c0        ; c1 invisible -> c0 must be visible (node was!)
+    lda pvs_tmp
+    beq @pvs_only_c1        ; c0 invisible -> descend straight to c1!
+    ; Both children visible in PVS: once >=4 columns are solid, cull occluded
+    ; subtrees with one bbox_cull instead of descending into hidden leaves.
+    lda solid_cnt
+    cmp #4
+    bcc @pvs_do_ns
+    ldy #12
+    lda (tptr),y
+    sta bb_x1
+    iny
+    lda (tptr),y
+    sta bb_y1
+    iny
+    lda (tptr),y
+    sta bb_x2
+    iny
+    lda (tptr),y
+    sta bb_y2
+    jsr bbox_cull
+    bcc @pvs_do_ns
+    jmp @pop
+@pvs_do_ns:
+    ; Run node_side for exact front-to-back order
+    jsr node_side
+    jmp @push_split
+@pvs_only_c0:
+    ldy #8
+    lda (tptr),y
+    sta bsp_node
+    iny
+    lda (tptr),y
+    sta bsp_leaf
+    jmp @walk
+@pvs_only_c1:
+    ldy #10
+    lda (tptr),y
+    sta bsp_node
+    iny
+    lda (tptr),y
+    sta bsp_leaf
+    jmp @walk
+@push_split:
+.else
     jsr bsp_node_ptr
     ldy #12             ; subtree bbox -> zp for the shared cull
     lda (tptr),y
@@ -465,6 +566,7 @@ render_bsp:
     bcc :+
     jmp @pop            ; whole subtree outside the view
 :   jsr node_side
+.endif
     ; push far child (the pair at Y^2), descend into near
     lda (tptr),y
     pha                 ; near idx
@@ -511,10 +613,18 @@ render_bsp:
 
 ; ---------------------------------------------------------------------------
 draw_subsector:         ; X = subsector index
+.ifdef E1M1
+    ; Precomputed subsector-octant PVS check (9 cycles; replaces WAD REJECT)
+    lda pvs_ss_oct,x
+    and cam_oct_mask
+    bne :+
+    rts
+:
 .ifdef FULL_E1M1
     lda #MAP_COMMON_BANK
     sta MMC5_PRG_A000
 .endif
+.else
     ; WAD REJECT: skip the whole subsector if its sector is precomputed as
     ; invisible from the camera's sector (rj_ptr set in render_frame)
     lda ss_sector,x
@@ -532,7 +642,9 @@ draw_subsector:         ; X = subsector index
     and rt_acc
     beq :+
     rts
-:   ; leaf-level bbox cull (much tighter than the node unions)
+:
+.endif
+    ; leaf-level bbox cull (tight 90-deg FOV + solid_mask occlusion check)
     lda ss_bx1,x
     sta bb_x1
     lda ss_by1,x
@@ -569,6 +681,22 @@ draw_subsector:         ; X = subsector index
 @sl:
     lda seg_rom_bank
     sta MMC5_PRG_A000
+    ; Skip pure-open same-height portals (floor & ceiling are pre-filled once/frame!)
+    ldy #9
+    lda (seg_rom_ptr),y     ; back_sector
+    cmp #$FF
+    beq @copy_verts
+    tax
+    dey
+    lda (seg_rom_ptr),y     ; front_sector
+    tay
+    lda SECTOR_CEIL_RT,y
+    cmp SECTOR_CEIL_RT,x
+    bne @copy_verts
+    lda SECTOR_FLOOR_RT,y
+    cmp SECTOR_FLOOR_RT,x
+    beq @skip_seg
+@copy_verts:
     ldy #0
     lda (seg_rom_ptr),y
     sta wall_record+0
@@ -584,6 +712,7 @@ draw_subsector:         ; X = subsector index
     lda #MAP_COMMON_BANK
     sta MMC5_PRG_A000
     jsr do_seg
+@skip_seg:
     dec ss_n
     beq @ss_done
     inc ss_idx
@@ -613,6 +742,8 @@ draw_subsector:         ; X = subsector index
     inc seg_rom_ptr+1
     jmp @sl
 @ss_done:
+    lda #MAP_COMMON_BANK
+    sta MMC5_PRG_A000
     rts
 
 init_seg_stream:
@@ -814,6 +945,195 @@ load_seg:
 
 bit_tbl:
     .byte $01, $02, $04, $08, $10, $20, $40, $80
+
+.ifdef E1M1
+; 16-bin conservative 4-octant (180-deg) camera FOV masks indexed by pang_hi >> 4
+cam_oct_mask_tbl:
+    .byte $C3, $87, $87, $0F, $0F, $1E, $1E, $3C
+    .byte $3C, $78, $78, $F0, $F0, $E1, $E1, $C3
+
+; Ensure pvs_ss_oct / pvs_node_oct are populated for X = cam_ss.
+; Cache hit (95%+ of frames) returns in 12 cycles; miss unpacks from PVS0..PVS3
+; in HUDCODE ($8000) and propagates bottom-up over map_nodes.
+pvs_ensure_ss:
+    txa
+    clc
+    adc #1
+    cmp pvs_cached_ss_p1
+    bne @pvs_miss
+    rts
+@pvs_miss:
+    sta pvs_cached_ss_p1
+    lda prg8000_sh
+    pha
+    lda #HUD_CODE_BANK
+    sta prg8000_sh
+    sta MMC5_PRG_8000
+    jsr pvs_load_ss_impl
+    pla
+    sta prg8000_sh
+    sta MMC5_PRG_8000
+    rts
+
+; Pre-fill back compose buffer (rf_back = 0 -> BUFA, 1 -> BUFB) with static
+; unified floor/ceiling Bayer gradient once per frame (~6,440 cyc in HUDCODE).
+prefill_back_buf:
+    lda prg8000_sh
+    pha
+    lda #HUD_CODE_BANK
+    sta prg8000_sh
+    sta MMC5_PRG_8000
+    lda rf_back
+    bne @pf_b
+    jsr prefill_bufa_impl
+    jmp @pf_done
+@pf_b:
+    jsr prefill_bufb_impl
+@pf_done:
+    pla
+    sta prg8000_sh
+    sta MMC5_PRG_8000
+    rts
+
+.segment "HUDCODE"
+.macro GEN_PREFILL_BUF bufnt, bufex
+    ; Fill 640 ExAttr bytes with FLAT_BANK | $80 ($BC): 128 x 5 = 3,840 cyc
+    lda #(FLAT_BANK | $80)
+    ldx #127
+:   sta bufex + $000,x
+    sta bufex + $080,x
+    sta bufex + $100,x
+    sta bufex + $180,x
+    sta bufex + $200,x
+    dex
+    bpl :-
+    ; Fill 640 NT bytes (32 cols x 20 rows): 20 x (2 + 128) = 2,600 cyc
+    ; Rows 0..2: continuous Bayer ceiling (162, 161, 160)
+    lda #162
+    .repeat 32, c
+    sta bufnt + c*VIEW_ROWS + 0
+    .endrepeat
+    lda #161
+    .repeat 32, c
+    sta bufnt + c*VIEW_ROWS + 1
+    .endrepeat
+    lda #160
+    .repeat 32, c
+    sta bufnt + c*VIEW_ROWS + 2
+    .endrepeat
+    ; Rows 3..9: black ceiling (tile 4)
+    lda #4
+    .repeat 7, dr
+        .repeat 32, c
+        sta bufnt + c*VIEW_ROWS + (3 + dr)
+        .endrepeat
+    .endrepeat
+    ; Rows 10..19: continuous Bayer floor (149..158)
+    .repeat 10, dr
+        lda #(FLOOR_GRAD_BASE + dr)
+        .repeat 32, c
+        sta bufnt + c*VIEW_ROWS + (10 + dr)
+        .endrepeat
+    .endrepeat
+    rts
+.endmacro
+
+prefill_bufa_impl:
+    GEN_PREFILL_BUF BUFA_NT, BUFA_EX
+
+prefill_bufb_impl:
+    GEN_PREFILL_BUF BUFB_NT, BUFB_EX
+
+pvs_load_ss_impl:           ; X = cam_ss (0..MAP_SS_COUNT-1)
+    stx pvs_tmp
+    lda #0
+    tax
+@clr_ss:
+    sta pvs_ss_oct,x
+    inx
+    bne @clr_ss
+    lda #PVS_INDEX_BANK
+    sta MMC5_PRG_A000
+    ldx pvs_tmp
+    lda pvs_ptr_lo,x
+    sta tptr
+    lda pvs_ptr_hi,x
+    sta tptr+1
+    lda pvs_bank,x
+    sta MMC5_PRG_A000
+    ldy #0
+@unpack:
+    lda (tptr),y
+    cmp #$FF
+    beq @unpack_done
+    tax
+    iny
+    bne :+
+    inc tptr+1
+:   lda (tptr),y
+    sta pvs_ss_oct,x
+    iny
+    bne @unpack
+    inc tptr+1
+    bne @unpack
+@unpack_done:
+    ; Bottom-up topological propagation: children always have index < parent
+.ifdef FULL_E1M1
+    lda #MAP_GEOM_BANK
+.else
+    lda #MAP_COMMON_BANK
+.endif
+    sta MMC5_PRG_A000
+    lda #<map_nodes
+    sta tptr
+    lda #>map_nodes
+    sta tptr+1
+    lda #0
+    sta rt_acc              ; cur_node = 0
+@prop:
+    ldy #8
+    lda (tptr),y            ; c0_idx
+    tax
+    iny
+    lda (tptr),y            ; c0_isleaf
+    beq @pc0_n
+    lda pvs_ss_oct,x
+    jmp @pc0_ok
+@pc0_n:
+    lda pvs_node_oct,x
+@pc0_ok:
+    sta pvs_tmp
+    ldy #10
+    lda (tptr),y            ; c1_idx
+    tax
+    iny
+    lda (tptr),y            ; c1_isleaf
+    beq @pc1_n
+    lda pvs_ss_oct,x
+    jmp @pc1_ok
+@pc1_n:
+    lda pvs_node_oct,x
+@pc1_ok:
+    ora pvs_tmp
+    ldx rt_acc
+    sta pvs_node_oct,x
+    inx
+    cpx #<MAP_NODE_COUNT
+    beq @prop_done
+    stx rt_acc
+    lda tptr
+    clc
+    adc #16
+    sta tptr
+    bcc @prop
+    inc tptr+1
+    bne @prop
+@prop_done:
+    lda #MAP_COMMON_BANK
+    sta MMC5_PRG_A000
+    rts
+.segment "CODE"
+.endif
 
 ; ---------------------------------------------------------------------------
 ; find_subsector: point-locate px/py -> X (subsector index)

@@ -14,6 +14,10 @@
 .export exit_use_x_lo, exit_use_x_hi, exit_use_y_lo, exit_use_y_hi
 .export MAP_ROOT_NODE : absolute
 MAP_ROOT_NODE = 0
+.export MAP_NODE_COUNT : absolute
+MAP_NODE_COUNT = 5
+.export MAP_SS_COUNT : absolute
+MAP_SS_COUNT = 6
 .export PLAYER_PX : absolute
 PLAYER_PX = 4096
 .export PLAYER_PY : absolute
@@ -47,6 +51,7 @@ PY_MIN_H = 4
 .export PY_MAX_H : absolute
 PY_MAX_H = 19
 .export reject_tbl
+.export pvs_bank, pvs_ptr_lo, pvs_ptr_hi
 .segment "LUT01"
 map_verts:
     .byte $00, $24, $00, $0E, $00, $24, $00, $14, $00, $24, $00, $04, $00, $24, $00, $0A
@@ -166,3 +171,16 @@ exit_use_y_hi:
     ; empty
 reject_tbl:
     .byte $00, $00, $00
+.segment "PVS0"
+pvs_bank:
+    .byte $8A, $8A, $8A, $8A, $8A, $8A
+pvs_ptr_lo:
+    .byte $12, $1F, $2C, $39, $46, $53
+pvs_ptr_hi:
+    .byte $A0, $A0, $A0, $A0, $A0, $A0
+pvs_data0:
+    .byte $00, $FF, $01, $FF, $02, $18, $03, $18, $04, $10, $05, $18, $FF, $00, $FF, $01
+    .byte $FF, $02, $FF, $03, $18, $04, $30, $05, $FF, $FF, $00, $81, $01, $FF, $02, $FF
+    .byte $03, $FF, $04, $F0, $05, $FF, $FF, $00, $81, $01, $81, $02, $FF, $03, $FF, $04
+    .byte $FF, $05, $C1, $FF, $00, $81, $01, $83, $02, $0F, $03, $FF, $04, $FF, $05, $FF
+    .byte $FF, $00, $81, $01, $FF, $02, $FF, $03, $38, $04, $FF, $05, $FF, $FF

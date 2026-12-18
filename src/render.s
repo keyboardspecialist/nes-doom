@@ -26,6 +26,9 @@
 .endif
 .import render_bsp, find_sector, find_subsector, load_seg
 .import range_open
+.ifdef E1M1
+.import pvs_ensure_ss, prefill_back_buf
+.endif
 .ifdef FULL_E1M1
 .import load_seg_rest
 .endif
@@ -163,6 +166,15 @@ init_camera:
     sta vang_gen            ; force full WRAM/BSS stamp clear on first frame
 .ifdef E1M1
     jsr init_doors
+    lda prg8000_sh
+    pha
+    lda #HUD_CODE_BANK
+    sta prg8000_sh
+    sta MMC5_PRG_8000
+    jsr init_wall_subrun_ram
+    pla
+    sta prg8000_sh
+    sta MMC5_PRG_8000
 .endif
     rts
 
@@ -220,7 +232,10 @@ render_frame:
     jsr collect_pickups
     jsr update_enemies
 .endif
-    jsr find_sector     ; -> cam_sec; eye follows the camera's sector floor
+    jsr find_sector     ; -> cam_sec, X = cam_ss; eye follows camera sector floor
+.ifdef E1M1
+    jsr pvs_ensure_ss   ; unpack/cache precomputed subsector PVS (12 cyc on hit)
+.endif
     ldx cam_sec
 .ifdef E1M1
     lda SECTOR_FLOOR_RT,x
@@ -238,7 +253,7 @@ render_frame:
     tax
     lda cam_sec
     sta BUFA_PAL_SEC,x
-.endif
+.else
     ; rj_ptr = reject_tbl + cam_sec * REJECT_ROWB. Keep both product bytes so
     ; maps whose REJECT rows cross a page retain the same behavior as E1M1.
     lda cam_sec
@@ -252,6 +267,7 @@ render_frame:
     lda MMC5_MULT_B
     adc #>reject_tbl
     sta rj_ptr+1
+.endif
     lda front_buf
     eor #1
     sta rf_back
@@ -265,6 +281,7 @@ render_frame:
     ldx rf_back
     lda #0
     sta BUFA_EXPLOSION_SOUND,x
+    jsr prefill_back_buf    ; pre-fill static floor/ceil once per frame (~6.4k cyc)
     jsr sprite_frame_begin
 .endif
     ; Precompute BBOX_REG_CULL[0..8]: 1 iff the entire camera-relative AABB
@@ -1568,30 +1585,69 @@ shift3_cx:              ; hi16(mul_r) >> 3 signed -> A=lo X=hi
 mul_h_rzh:              ; A = h (SIGNED) -> A/X = (h * rzh1) >> 8, signed
     ora #0
     beq mh_zero
+    sta MMC5_MULT_A
     sta mul_a
     lda rzh1
-    sta mul_b
+    sta MMC5_MULT_B
+    ldx MMC5_MULT_B     ; hi(h_u * rzh1_lo)
     lda rzh1+1
-    sta mul_b+1
-    jsr mul8s16u
+    sta MMC5_MULT_B
+    txa
+    clc
+    adc MMC5_MULT_A     ; lo = hi(h_u*lo) + lo(h_u*hi)
+    ldx MMC5_MULT_B     ; hi = hi(h_u*hi)
+    bcc :+
+    inx
+:   bit mul_a
+    bpl @mhr_done
+    sec
+    sbc rzh1
+    sta mul_r+1
+    txa
+    sbc rzh1+1
+    tax
     lda mul_r+1
-    ldx mul_r+2
+@mhr_done:
     rts
 
 mul_h_step:             ; A = h (SIGNED) -> A/X = (h * rzstep) >> 8, signed
     ora #0
     beq mh_zero
+    sta MMC5_MULT_A
     sta mul_a
     lda rzstep
     ora rzstep+1
     beq mh_zero
     lda rzstep
-    sta mul_b
+    sta MMC5_MULT_B
+    ldx MMC5_MULT_B     ; hi(h_u * rzstep_lo)
     lda rzstep+1
-    sta mul_b+1
-    jsr mul8s16s
+    sta MMC5_MULT_B
+    txa
+    clc
+    adc MMC5_MULT_A     ; lo = hi(h_u*lo) + lo(h_u*hi)
+    ldx MMC5_MULT_B     ; hi = hi(h_u*hi)
+    bcc :+
+    inx
+:   bit mul_a
+    bpl @mhs_hpos
+    sec
+    sbc rzstep
+    sta mul_r+1
+    txa
+    sbc rzstep+1
+    tax
     lda mul_r+1
-    ldx mul_r+2
+@mhs_hpos:
+    bit rzstep+1
+    bpl @mhs_done
+    sta mul_r+1
+    txa
+    sec
+    sbc mul_a
+    tax
+    lda mul_r+1
+@mhs_done:
     rts
 mh_zero:
     lda #0
@@ -3340,10 +3396,14 @@ do_seg:
 @unclipped_fast:
     ; Fast path (>95% of surviving segs): both tz >= 256 (outside recipf clamp,
     ; no near clip needed). Lazily project via 128-entry WRAM cache.
-    jsr proj_vert           ; X = seg_a2 (v2)
-    ldx seg_a1
+    lda XC_FLAGS,x          ; X = seg_a2 (v2)
+    bmi :+
+    jsr proj_vert
+:   ldx seg_a1
+    lda XC_FLAGS,x
+    bmi :+
     jsr proj_vert           ; X = seg_a1 (v1)
-    lda XC_CX_LO,x
+:   lda XC_CX_LO,x
     sta cx1
     lda XC_CX_HI,x
     sta cx1+1
@@ -4117,6 +4177,8 @@ do_seg_check_proj:
 @occ_right_edge:
     lda #32
 :   sta col_r
+    lda solid_cnt
+    beq @exact_open
     ldx col_l
     ldy col_r
     dey
@@ -4186,6 +4248,26 @@ do_seg_check_proj:
     sta rzstep+1
     beq @rzstep_done
 @rzstep_nz:
+    ldy n0c
+    cpy #1
+    bne @rzs_chk2
+    lda mul_a
+    sta rzstep
+    lda mul_a+1
+    sta rzstep+1
+    jmp @rzstep_done
+@rzs_chk2:
+    cpy #2
+    bne @rzs_mul
+    lda mul_a+1
+    cmp #$80
+    ror
+    sta rzstep+1
+    lda mul_a
+    ror
+    sta rzstep
+    jmp @rzstep_done
+@rzs_mul:
     lda tclip
     bpl :+
     lda #0
@@ -4195,8 +4277,7 @@ do_seg_check_proj:
     lda #0
     sbc mul_a+1
     sta mul_a+1
-:   ldy n0c
-    lda recip_col_lo,y
+:   lda recip_col_lo,y
     sta mul_b
     lda recip_col_hi,y
     sta mul_b+1
@@ -4291,6 +4372,24 @@ do_seg_check_proj:
     sbc uacc+1
     sta mul_a+1
     ldy n0c
+    cpy #1
+    bne @us_chk2
+    lda mul_a
+    sta ustep
+    lda mul_a+1
+    sta ustep+1
+    jmp @ustep_done
+@us_chk2:
+    cpy #2
+    bne @us_mul
+    lsr mul_a+1
+    lda mul_a
+    ror
+    sta ustep
+    lda mul_a+1
+    sta ustep+1
+    jmp @ustep_done
+@us_mul:
     lda recip_col_lo,y
     sta mul_b
     lda recip_col_hi,y
@@ -4300,6 +4399,7 @@ do_seg_check_proj:
     sta ustep
     lda mul_r+3
     sta ustep+1
+@ustep_done:
     ; --- perspective u (kills affine swim): uoz = u*rzh/256 is linear in
     ; screen x, so an exact u = (uoz << 16) / rzh can re-anchor the affine
     ; interpolation every 8 drawn columns (resync_u). Only worth it on wide
@@ -4909,15 +5009,27 @@ emit_column_m5:
     tay
     lda colbase_lo,y
     sta dst_nt
+.ifdef E1M1
+    sta sm_wsr_dnt+1
+.endif
     lda colbase_hi,y
     sta dst_nt+1
+.ifdef E1M1
+    sta sm_wsr_dnt+2
+.endif
     lda dst_nt
     clc
     adc #$80
     sta dst_ex
+.ifdef E1M1
+    sta sm_wsr_dex+1
+.endif
     lda dst_nt+1
     adc #$02
     sta dst_ex+1
+.ifdef E1M1
+    sta sm_wsr_dex+2
+.endif
 .ifdef E1M1
     lda seg_style
     sta cur_style
@@ -4978,25 +5090,9 @@ emit_column_m5:
     bcc :+
     lda floor0
 :   sta b_row
-    ; ceiling [ceil0, t)
+    ; ceiling [ceil0, t): already pre-filled once/frame on E1M1!
+.ifndef E1M1
     ldy ceil0
-.ifdef E1M1
-    cpy t_row
-    bcs @cedone
-    tya
-    clc
-    adc fl_thr          ; seg_light * 20 + ceil0
-    tax
-@ce:
-    lda ceil_grad_lut,x
-    sta (dst_nt),y
-    lda #CEIL_EX
-    sta (dst_ex),y
-    inx
-    iny
-    cpy t_row
-    bcc @ce
-.else
 @ce:
     cpy t_row
     bcs @cedone
@@ -5006,8 +5102,8 @@ emit_column_m5:
     sta (dst_ex),y
     iny
     bne @ce
-.endif
 @cedone:
+.endif
     lda two_sided
     beq @solid
     jmp @portal
@@ -5071,10 +5167,8 @@ emit_column_m5:
     sta ew_top
     sta ew_bot
 @swdone:
-    ; floor [b, floor0)
-.ifdef E1M1
-    jsr emit_floor_run
-.else
+    ; floor [b, floor0): already pre-filled once/frame on E1M1!
+.ifndef E1M1
     ldy b_row
 @fl:
     cpy floor0
@@ -5364,10 +5458,8 @@ emit_column_m5:
     sta ew_bot
 .endif
 @nolower:
-    ; floor [b, floor0)
-.ifdef E1M1
-    jsr emit_floor_run
-.else
+    ; floor [b, floor0): already pre-filled once/frame on E1M1!
+.ifndef E1M1
     ldy b_row
 @pfl:
     cpy floor0
@@ -5410,30 +5502,6 @@ emit_column_m5:
 :   rts
 
 .ifdef E1M1
-
-; ---------------------------------------------------------------------------
-; Option A wall & floor helpers: clean Bayer 4x4 dithered architectural tiles
-; with perspective-correct vertical & horizontal seams.
-; ---------------------------------------------------------------------------
-emit_floor_run:
-    ldy b_row
-    cpy floor0
-    bcs @done
-    tya
-    clc
-    adc fl_thr          ; seg_light * 20 + b_row
-    tax
-@fl:
-    lda floor_grad_lut,x
-    sta (dst_nt),y
-    lda #FLOOR_EX       ; FLAT_BANK | $80 (bright cool/gray/nukage ramp)
-    sta (dst_ex),y
-    inx
-    iny
-    cpy floor0
-    bcc @fl
-@done:
-    rts
 
 .segment "FIXED"
 
@@ -5487,12 +5555,27 @@ half_sl_tbl:
     .byte 2, 0, 4, 0, 4, 0, 6, 0, 8, 0, 8, 0, 10
 
 ; Option C: compute wall_ex_hi (ramp | pal_light), PRG codebook banks for top /
-; horizon / bottom slopes, and 8-byte-aligned VQ pointers cb_nt_ptr / cb_bk_ptr.
+; horizon / bottom slopes, and patch RAM-resident wall_subrun_ram directly.
 setup_wall_part:
     lda cur_style
     and #$80
+    bmi @swp_cool
     ora emit_lt
     sta wall_ex_hi
+    sta sm_wsr_exhi+1
+    ldx wall_d
+    jmp @swp_go
+@swp_cool:
+    ; Cool walls always use Palette 2 ($80); Palette 3 ($C0) is warm+floor bridge
+    sta wall_ex_hi
+    sta sm_wsr_exhi+1
+    ldx wall_d
+    lda emit_lt
+    beq @swp_go
+    cpx #3
+    bcs @swp_go
+    inx
+@swp_go:
     lda cur_style
     and #$0F
     tay
@@ -5509,20 +5592,19 @@ setup_wall_part:
     clc
     adc seg_sl_bot
     sta cb_bank_bot
-    ldx wall_d
     lda uacc+1
     asl
     and #$78                ; u_phase << 3
     ora d_lo_bit,x
-    sta cb_nt_ptr
-    sta cb_bk_ptr
+    sta sm_wsr_nt+1
+    sta sm_wsr_bk+1
     lda style_nt_hi,y       ; $A0 + ((cur_style & 7) << 2)
     clc
     adc d_hi_bit,x
-    sta cb_nt_ptr+1
+    sta sm_wsr_nt+2
     clc
     adc #2
-    sta cb_bk_ptr+1
+    sta sm_wsr_bk+2
     rts
 
 style_cb_base:
@@ -5537,7 +5619,7 @@ style_nt_hi:
 ; Option C: fill interior wall run [ers, ere) from the 112KB 7-slope BX3D VQ
 ; codebook mapped at $A000. Hoists PRG bank switches out of the per-row loop
 ; with 5 distance-scaled horizon bands (0..5, 6..8, 9..10, 11..13, 14..19),
-; or 1 single bank switch when unsloped.
+; or 1 single bank switch when unsloped. Y holds cur_row across all bands.
 ; Input: A = part_span (1..120), ers, ere, raw_top.
 emit_wall_run:
     cmp #64
@@ -5546,12 +5628,12 @@ emit_wall_run:
 :   tax
     lda vstep_tbl,x
     sta v_step
+    sta sm_wsr_vstep+1
     ldy ers
     cpy ere
     bcc :+
     rts
-:   sty cur_row
-    ; Centered initial v_acc = (ers - raw_top) * v_step + (v_step >> 1)
+:   ; Centered initial v_acc = (ers - raw_top) * v_step + (v_step >> 1)
     tya
     sec
     sbc raw_top
@@ -5584,15 +5666,13 @@ emit_wall_run:
     bne @sloped_split
     sta MMC5_PRG_A000
     lda ere
-    sta mtmp+1
-    jsr wall_subrun
+    jsr wall_subrun_ram
     lda #MAP_COMMON_BANK
     sta MMC5_PRG_A000
     rts
 @sloped_split:
-    ; Band 1: rows [cur_row, min(ere, 6)) -> full top slope
-    lda cur_row
-    cmp #6
+    ; Band 1: rows [Y, min(ere, 6)) -> full top slope
+    cpy #6
     bcs @band_htop
     lda cb_bank_top
     sta MMC5_PRG_A000
@@ -5600,15 +5680,12 @@ emit_wall_run:
     cmp #6
     bcc :+
     lda #6
-:   sta mtmp+1
-    jsr wall_subrun
-    lda cur_row
-    cmp ere
+:   jsr wall_subrun_ram
+    cpy ere
     bcs @wall_done
 @band_htop:
-    ; Band 2: rows [cur_row, min(ere, 9)) -> half top slope
-    lda cur_row
-    cmp #9
+    ; Band 2: rows [Y, min(ere, 9)) -> half top slope
+    cpy #9
     bcs @band_mid
     ldx seg_sl_top
     lda cb_bank_mid
@@ -5621,15 +5698,12 @@ emit_wall_run:
     cmp #9
     bcc :+
     lda #9
-:   sta mtmp+1
-    jsr wall_subrun
-    lda cur_row
-    cmp ere
+:   jsr wall_subrun_ram
+    cpy ere
     bcs @wall_done
 @band_mid:
-    ; Band 3: rows [cur_row, min(ere, 11)) -> flat horizon
-    lda cur_row
-    cmp #11
+    ; Band 3: rows [Y, min(ere, 11)) -> flat horizon
+    cpy #11
     bcs @band_hbot
     lda cb_bank_mid
     sta MMC5_PRG_A000
@@ -5637,15 +5711,12 @@ emit_wall_run:
     cmp #11
     bcc :+
     lda #11
-:   sta mtmp+1
-    jsr wall_subrun
-    lda cur_row
-    cmp ere
+:   jsr wall_subrun_ram
+    cpy ere
     bcs @wall_done
 @band_hbot:
-    ; Band 4: rows [cur_row, min(ere, 14)) -> half bottom slope
-    lda cur_row
-    cmp #14
+    ; Band 4: rows [Y, min(ere, 14)) -> half bottom slope
+    cpy #14
     bcs @band_bot
     ldx seg_sl_bot
     lda cb_bank_mid
@@ -5658,44 +5729,74 @@ emit_wall_run:
     cmp #14
     bcc :+
     lda #14
-:   sta mtmp+1
-    jsr wall_subrun
-    lda cur_row
-    cmp ere
+:   jsr wall_subrun_ram
+    cpy ere
     bcs @wall_done
 @band_bot:
-    ; Band 5: rows [cur_row, ere) -> full bottom slope
+    ; Band 5: rows [Y, ere) -> full bottom slope
     lda cb_bank_bot
     sta MMC5_PRG_A000
     lda ere
-    sta mtmp+1
-    jsr wall_subrun
+    jsr wall_subrun_ram
 @wall_done:
     lda #MAP_COMMON_BANK    ; restore $A000 LUT01 / common map bank
     sta MMC5_PRG_A000
     rts
 
-; Tight inner row loop: draws rows [cur_row, mtmp+1) with bank already selected.
-wall_subrun:
+; RAM-resident self-modifying wall_subrun (43 cyc/row vs 62 cyc/row in ROM).
+; Template lives in HUDCODE and is copied into BSS once in init_camera.
+.segment "HUDCODE"
+wall_subrun_tmpl:
+    sta sm_wsr_end+1        ; A = end_row
     ldx v_acc
-    ldy shr5_tbl,x          ; v_row = v_acc >> 5 (0..7)
-    lda (cb_nt_ptr),y       ; VQ tile ID
+    clc                     ; C=0 guaranteed into first adc (and after bcc!)
+wall_subrun_loop:
+    lda shr5_tbl,x          ; v_row = v_acc >> 5 (0..7)
     tax
-    lda (cb_bk_ptr),y       ; VQ CHR bank (11..59)
-    ora wall_ex_hi          ; | ramp | emit_lt
-    ldy cur_row
-    sta (dst_ex),y
-    txa
-    sta (dst_nt),y
+wsr_o_nt = * - wall_subrun_tmpl
+    lda $FFFF,x             ; VQ tile ID
+wsr_o_dnt = * - wall_subrun_tmpl
+    sta $FFFF,y             ; compose buffer NT[row]
+wsr_o_bk = * - wall_subrun_tmpl
+    lda $FFFF,x             ; VQ CHR bank (11..59)
+wsr_o_exhi = * - wall_subrun_tmpl
+    ora #$FF                ; | ramp | emit_lt
+wsr_o_dex = * - wall_subrun_tmpl
+    sta $FFFF,y             ; compose buffer ExRAM[row]
     lda v_acc
-    clc
-    adc v_step
+wsr_o_vstep = * - wall_subrun_tmpl
+    adc #$FF                ; + v_step (C=0 guaranteed!)
     sta v_acc
+    tax
     iny
-    sty cur_row
-    cpy mtmp+1
-    bcc wall_subrun
+wsr_o_end = * - wall_subrun_tmpl
+    cpy #$FF
+    bcc wall_subrun_loop
     rts
+WSR_SIZE = * - wall_subrun_tmpl
+
+init_wall_subrun_ram:
+    ldx #WSR_SIZE - 1
+@cpy:
+    lda wall_subrun_tmpl,x
+    sta wall_subrun_ram,x
+    dex
+    bpl @cpy
+    rts
+
+.segment "BSS"
+wall_subrun_ram:
+    .res WSR_SIZE
+
+sm_wsr_nt    = wall_subrun_ram + wsr_o_nt
+sm_wsr_dnt   = wall_subrun_ram + wsr_o_dnt
+sm_wsr_bk    = wall_subrun_ram + wsr_o_bk
+sm_wsr_exhi  = wall_subrun_ram + wsr_o_exhi
+sm_wsr_dex   = wall_subrun_ram + wsr_o_dex
+sm_wsr_vstep = wall_subrun_ram + wsr_o_vstep
+sm_wsr_end   = wall_subrun_ram + wsr_o_end
+
+.segment "FIXED"
 
 .segment "CODE"
 ; ---------------------------------------------------------------------------
@@ -5763,21 +5864,6 @@ open_portal_seg:
     lda floor_clip,y
     sta floor0
     inc cols_drawn
-    ; Compute column buffer pointers
-    tya
-    ora rf_backoff
-    tay
-    lda colbase_lo,y
-    sta dst_nt
-    lda colbase_hi,y
-    sta dst_nt+1
-    lda dst_nt
-    clc
-    adc #$80
-    sta dst_ex
-    lda dst_nt+1
-    adc #$02
-    sta dst_ex+1
     ; t_row = clamp(10 - clamp60(ytop_acc >> 7), [ceil0, floor0])
     lda ytop_acc
     asl
@@ -5814,27 +5900,7 @@ open_portal_seg:
     bcc :+
     lda floor0
 :   sta b_row
-    ; Draw ceiling [ceil0, t_row)
-    ldy ceil0
-    cpy t_row
-    bcs @op_cedone
-    tya
-    clc
-    adc fl_thr
-    tax
-@op_ce:
-    lda ceil_grad_lut,x
-    sta (dst_nt),y
-    lda #CEIL_EX
-    sta (dst_ex),y
-    inx
-    iny
-    cpy t_row
-    bcc @op_ce
-@op_cedone:
-    ; Draw floor [b_row, floor0)
-    jsr emit_floor_run
-    ; Narrow clip window (bt_row == t_row, bb_row == b_row; guard b_row < t_row)
+    ; Floor & ceiling are pre-filled once/frame: just narrow the clip window!
     ldy cur_col
     lda b_row
     cmp t_row
@@ -6321,27 +6387,57 @@ ee_clamp_range:
 ; for outer top/bottom edges + sloped portal upper lintel & lower step edges.
 ; Uses zero extra CHR tiles; fast-paths flat/same-row columns with zero overhead.
 ; ---------------------------------------------------------------------------
+slope_top_near_tbl:
+    .byte SLOPE_TOP_NEAR_3, SLOPE_TOP_NEAR_2, SLOPE_TOP_NEAR_1
+
 ee_write_top_tile:          ; Y = row, mtmp+2 = a (0..7), mtmp+3 = b (0..7)
     lda mtmp+2
     asl
     asl
     asl
     ora mtmp+3
+    sta vtmp                ; (a<<3)|b in 0..63
+    cpy #3
+    bcs @top_dark
+    ; Rows 0..2: exact pixel-matched ceiling banks (63, 62, 10) for cool & warm!
+    lda edge_top_ex
+    bmi @top_near_cool
+    and #$40
+    bne @top_nw_dark
+    lda edge_top_d64
+    bmi @top_nw_dark
+    lda #$80
+    bne @top_nw_put
+@top_nw_dark:
+    lda #$C0
+@top_nw_put:
+    ora vtmp
+    sta (dst_nt),y
+    lda slope_top_near_tbl,y
+    ora #$C0                ; Palette 3: warm wall + exact dithered ceiling
+    sta (dst_ex),y
+    rts
+@top_near_cool:
+    lda edge_top_d64
+    bmi @top_nc_dark
+    lda #$00
+    beq @top_nc_put
+@top_nc_dark:
+    lda #$40
+@top_nc_put:
+    ora vtmp
+    sta (dst_nt),y
+    lda slope_top_near_tbl,y
+    ora #$80                ; Palette 2: cool wall + exact dithered ceiling
+    sta (dst_ex),y
+    rts
+@top_dark:
+    lda vtmp
     ora edge_top_d64
     sta (dst_nt),y
-    lda #SLOPE_TOP_BANK
-    cpy #5
-    bcs @tset
-    ldx seg_light
-    bne @tset
-    ldx edge_top_ex
-    bpl @tset
-    lda #SLOPE_TOP_NEAR
-@tset:
-    sta vtmp
     lda edge_top_ex
     and #$C0
-    ora vtmp
+    ora #SLOPE_TOP_BANK
     sta (dst_ex),y
     rts
 
@@ -6351,30 +6447,59 @@ ee_write_bot_tile:          ; Y = row, mtmp+2 = a (0..7), mtmp+3 = b (0..7)
     asl
     asl
     ora mtmp+3
-    ora wall_d64
-    sta (dst_nt),y
-    lda wall_ex_hi
-    bpl @bwarm
+    sta vtmp                ; (a<<3)|b in 0..63
     tya
     clc
     adc fl_thr
     tax
     lda floor_grad_lut,x
     sec
-    sbc #FLOOR_GRAD_BASE
-    cmp #8
-    bcc :+
-    lda #7
-:   clc
+    sbc #FLOOR_GRAD_BASE    ; fl_lvl in 0..9
+    cmp #2
+    bcc @bot_dark           ; fl_lvl 0..1 (rows 10..11, near-black) -> Bank 9
+    sec
+    sbc #2                  ; 0..7 -> Banks 1..8 (exact match for rows 12..19!)
+    clc
     adc #SLOPE_BOT_COOL_0
-    bne @bset
-@bwarm:
-    lda #SLOPE_BOT_WARM
-@bset:
-    sta vtmp
+    pha
+    lda wall_ex_hi
+    bmi @bot_cool
+    and #$40
+    bne @bot_w_dark
+    lda wall_d64
+    bmi @bot_w_dark
+    lda #$80
+    bne @bot_w_put
+@bot_w_dark:
+    lda #$C0
+@bot_w_put:
+    ora vtmp
+    sta (dst_nt),y
+    pla
+    ora #$C0                ; Palette 3: warm wall + exact gray/nukage floor!
+    sta (dst_ex),y
+    rts
+@bot_cool:
+    lda wall_d64
+    bmi @bot_c_dark
+    lda #$00
+    beq @bot_c_put
+@bot_c_dark:
+    lda #$40
+@bot_c_put:
+    ora vtmp
+    sta (dst_nt),y
+    pla
+    ora #$80                ; Palette 2: cool wall + exact gray/nukage floor!
+    sta (dst_ex),y
+    rts
+@bot_dark:
+    lda vtmp
+    ora wall_d64
+    sta (dst_nt),y
     lda wall_ex_hi
     and #$C0
-    ora vtmp
+    ora #SLOPE_BOT_WARM     ; Bank 9: dark AO silhouette (rows 10..11)
     sta (dst_ex),y
     rts
 
@@ -6475,7 +6600,9 @@ emit_edges_e1m1:
     tax
     lda ceil0
     jsr ee_clamp_range
-    bcs @do_bot_j
+    bcc :+
+    jmp @do_bot
+:
 @top_loop:
     lda cur_row
     sec
@@ -6555,15 +6682,6 @@ emit_edges_e1m1:
     sta mtmp+3
     ora ek_bot
     beq @dp_j
-    ; Warm anti-sawtooth: skip 1px warm speck (a+b <= 2) to keep clean gray floor
-    lda wall_ex_hi
-    bmi @bot_fast_wr
-    lda ek_bot
-    clc
-    adc mtmp+3
-    cmp #3
-    bcc @dp_j
-@bot_fast_wr:
     lda ek_bot
     sta mtmp+2
     ldy b_row
@@ -6624,18 +6742,6 @@ emit_edges_e1m1:
     adc rt_dy+1
     sta mtmp+1              ; dr = (R_R - R)*8 + ek_R
     jsr edge_ab_from_d
-    ; Warm anti-sawtooth: treat tiny warm speck (a+b <= 2) as clean floor
-    lda wall_ex_hi
-    bmi @bot_chk_ab
-    lda mtmp+2
-    clc
-    adc mtmp+3
-    cmp #3
-    bcs @bot_chk_ab
-    lda #0
-    sta mtmp+2
-    sta mtmp+3
-@bot_chk_ab:
     ldy cur_row
     lda mtmp+2
     ora mtmp+3

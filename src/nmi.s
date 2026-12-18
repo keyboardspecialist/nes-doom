@@ -11,7 +11,9 @@
 .include "mmc5.inc"
 .include "globals.inc"
 
+.ifndef E1M1
 .import push_run
+.endif
 .ifdef E1M1
 .import sec_pal, hud_glyph_top, hud_glyph_bottom
 .import weapon_chr_page_lo, weapon_chr_page_hi
@@ -60,44 +62,38 @@ nmi_handler:
 .endif
 
 .ifndef M2DEMO
+.ifdef E1M1
+    ; 30 FPS split pusher handles all columns in IRQ@160 (ExRAM) + IRQ@199 (NT).
+    ; NMI only uploads dynamic HUD / face tiles with full vblank headroom.
+    lda HUD_DIRTY
+    beq @face_check
+    jsr upload_hud
+    jmp @skippush
+@face_check:
+    lda FACE_WANT
+    cmp FACE_SHOWN
+    beq @skippush
+    jsr upload_face
+@skippush:
+    lda #EXRAM_MODE_EXATTR
+    sta MMC5_EXRAM_MODE
+.else
     ; vblank push window — but only if we didn't interrupt a push already in
     ; flight (a late-running letterbox push shares all the pusher state; the
     ; register restore below still leaves it consistent to resume)
     lda push_active
     bne @skippush
-.ifdef E1M1
-    lda HUD_DIRTY
-    beq @face_check
-    jsr upload_hud
-    lda #0              ; six HUD runs consume the full column-push budget
-    jmp @set_quota
-@face_check:
-    lda FACE_WANT
-    cmp FACE_SHOWN
-    beq @normal_quota
-    jsr upload_face
-    lda #0              ; face upload consumes this frame's push headroom
-    jmp @set_quota
-@normal_quota:
-    lda #NMI_QUOTA
-@set_quota:
-    sta push_quota
-    lda #%10001100      ; push_run requires increment-32
-    sta $2000
-.else
     lda #NMI_QUOTA
     sta push_quota
-.endif
     lda #EXRAM_MODE_RAM
     sta MMC5_EXRAM_MODE
-.ifndef E1M1
     lda #%10001100      ; NMI on, inc-32
     sta $2000
-.endif
     jsr push_run
     lda #EXRAM_MODE_EXATTR
     sta MMC5_EXRAM_MODE
 @skippush:
+.endif
 .endif
 
 .ifdef E1M1

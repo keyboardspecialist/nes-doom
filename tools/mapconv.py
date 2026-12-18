@@ -41,6 +41,149 @@ def words(v):
     return [v & 0xFF, v >> 8]
 
 
+def compute_subsector_pvs(verts, segs, nodes, subsectors, root):
+    """Exact conservative 2D angular-interval PVS for every convex subsector.
+    Only permanent 1-sided walls (back is None) occlude; all 2-sided portals,
+    doors, and lifts stay open. Returns list[list[(target_ss, oct_mask)]]."""
+    nss = len(subsectors)
+    if nss == 0 or not nodes:
+        return [[(i, 0xFF) for i in range(nss)] for _ in range(nss)]
+
+    two_pi = 2.0 * math.pi
+    eps = 1e-6
+    pad_rad = math.radians(4.0)  # conservative octant pad for sprites/corners
+
+    def add_interval(intervals, lo, hi):
+        out = []
+        inserted = False
+        for a, b in intervals:
+            if b < lo - eps:
+                out.append((a, b))
+            elif hi < a - eps:
+                if not inserted:
+                    out.append((lo, hi))
+                    inserted = True
+                out.append((a, b))
+            else:
+                lo = min(lo, a)
+                hi = max(hi, b)
+        if not inserted:
+            out.append((lo, hi))
+        return out
+
+    def open_subintervals(intervals, lo, hi):
+        cur = lo
+        res = []
+        for a, b in intervals:
+            if b <= cur + eps:
+                continue
+            if a >= hi - eps:
+                break
+            if a > cur + eps:
+                res.append((cur, min(a, hi)))
+            cur = max(cur, b)
+            if cur >= hi - eps:
+                break
+        if cur < hi - eps:
+            res.append((cur, hi))
+        return res
+
+    def vis_360(px, py):
+        solid = []
+        vis_ss = {}
+
+        def is_full():
+            return (len(solid) == 1 and solid[0][0] <= eps
+                    and solid[0][1] >= two_pi - eps)
+
+        def walk(ref, is_leaf):
+            if is_full():
+                return
+            if is_leaf:
+                first, cnt, _sec = subsectors[ref]
+                for k in range(cnt):
+                    v1, v2 = segs[first + k][0], segs[first + k][1]
+                    bs = segs[first + k][7]
+                    x1, y1 = verts[v1]
+                    x2, y2 = verts[v2]
+                    dx1, dy1 = x1 - px, y1 - py
+                    dx2, dy2 = x2 - px, y2 - py
+                    if dx1 * dy2 - dy1 * dx2 >= 0:
+                        continue
+                    a1 = math.atan2(dy1, dx1) % two_pi
+                    a2 = math.atan2(dy2, dx2) % two_pi
+                    span = (a1 - a2) % two_pi
+                    if span <= eps or span >= math.pi:
+                        continue
+                    segs_int = ([(a2, a1)] if a2 < a1
+                                else [(a2, two_pi), (0.0, a1)])
+                    obits = 0
+                    for lo, hi in segs_int:
+                        for oa, ob in open_subintervals(solid, lo, hi):
+                            pa = (oa - pad_rad) % two_pi
+                            pb = (ob + pad_rad) % two_pi
+                            o0 = int(pa * 8 / two_pi) & 7
+                            o1 = int((pb - 1e-9) * 8 / two_pi) & 7
+                            cur = o0
+                            while True:
+                                obits |= 1 << cur
+                                if cur == o1:
+                                    break
+                                cur = (cur + 1) & 7
+                    if obits:
+                        vis_ss[ref] = vis_ss.get(ref, 0) | obits
+                        if bs is None:
+                            for lo, hi in segs_int:
+                                solid[:] = add_interval(solid, lo, hi)
+                return
+            nx, ny, ndx, ndy, c0, c1, _bb = nodes[ref]
+            side = (px - nx) * ndy - (py - ny) * ndx
+            fc, sc = (c0, c1) if side >= 0 else (c1, c0)
+            walk(fc[0], fc[1])
+            walk(sc[0], sc[1])
+
+        walk(root, False)
+        return vis_ss
+
+    # Vertex -> subsectors adjacency so direct vertex-sharing neighbors are always 0xFF
+    vert_ss = {}
+    ss_pts = []
+    for ssi, (first, cnt, _sec) in enumerate(subsectors):
+        vs = []
+        mids = []
+        for k in range(cnt):
+            v1, v2 = segs[first + k][0], segs[first + k][1]
+            vert_ss.setdefault(v1, set()).add(ssi)
+            vert_ss.setdefault(v2, set()).add(ssi)
+            p1, p2 = verts[v1], verts[v2]
+            vs.append(p1)
+            vs.append(p2)
+            mids.append(((p1[0] + p2[0]) * 0.5, (p1[1] + p2[1]) * 0.5))
+        cx = sum(p[0] for p in vs) / len(vs)
+        cy = sum(p[1] for p in vs) / len(vs)
+        pts = [(cx, cy)]
+        for vx, vy in set(vs):
+            pts.append((vx + 0.02 * (cx - vx), vy + 0.02 * (cy - vy)))
+        for mx, my in mids:
+            pts.append((mx + 0.02 * (cx - mx), my + 0.02 * (cy - my)))
+        ss_pts.append((pts, {segs[first + k][0] for k in range(cnt)}
+                       | {segs[first + k][1] for k in range(cnt)}))
+
+    pvs = []
+    for ssi in range(nss):
+        pts, vset = ss_pts[ssi]
+        union = {}
+        for qx, qy in pts:
+            for tss, ob in vis_360(qx, qy).items():
+                union[tss] = union.get(tss, 0) | ob
+        union[ssi] = 0xFF
+        for v in vset:
+            for nb in vert_ss[v]:
+                union[nb] = 0xFF
+        pvs.append(sorted(union.items()))
+    return pvs
+
+
 def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
              eye_rel, reject=None, things=None, doors=None, door_uses=None,
               lifts=None, exit_uses=None, full=False):
@@ -176,6 +319,8 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
         f.write(".export lift_x2_lo, lift_x2_hi, lift_y2_lo, lift_y2_hi\n")
         f.write(".export exit_use_x_lo, exit_use_x_hi, exit_use_y_lo, exit_use_y_hi\n")
         for name, val in (("MAP_ROOT_NODE", root),
+                          ("MAP_NODE_COUNT", len(nodes)),
+                          ("MAP_SS_COUNT", len(subsectors)),
                           ("PLAYER_PX", int(px) & 0xFFFF),
                           ("PLAYER_PY", int(py) & 0xFFFF),
                           ("PLAYER_ANG", int(ang) & 0xFFFF),
@@ -192,6 +337,7 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
                           ("PY_MIN_H", pymin_h), ("PY_MAX_H", pymax_h)):
             f.write(f".export {name} : absolute\n{name} = {val}\n")
         f.write(".export reject_tbl\n")
+        f.write(".export pvs_bank, pvs_ptr_lo, pvs_ptr_hi\n")
         if full:
             split = 682 * 12
             assert len(sdata[:split]) <= 8192 and len(sdata[split:]) <= 8192
@@ -252,9 +398,46 @@ def emit_map(path, verts, segs, nodes, subsectors, sectors, root, player,
             ("reject_tbl", list(rej)),
         ):
             f.write(f"{name}:\n{byte_rows(vals)}\n")
+
+        # Precomputed per-subsector sparse octant PVS packed into PVS0..PVS3 ($A000)
+        pvs_lists = compute_subsector_pvs(verts, segs, nodes, subsectors, root)
+        pvs_bank_ids = (("PVS0", 0x8A), ("PVS1", 0x8B), ("PVS2", 0x8C), ("PVS3", 0x8F))
+        nss = len(subsectors)
+        pvs_hdr_sz = 3 * nss
+        pvs_banks = [bytearray(pvs_hdr_sz), bytearray(), bytearray(), bytearray()]
+        pvs_bank_tbl = [0] * nss
+        pvs_lo_tbl = [0] * nss
+        pvs_hi_tbl = [0] * nss
+        bi = 0
+        for ssi, pairs in enumerate(pvs_lists):
+            rec = bytearray()
+            for tss, ob in pairs:
+                rec.append(tss)
+                rec.append(ob)
+            rec.append(0xFF)
+            while len(pvs_banks[bi]) + len(rec) > 8192:
+                bi += 1
+                assert bi < len(pvs_banks), "PVS exceeds 4 x 8KB banks"
+            addr = 0xA000 + len(pvs_banks[bi])
+            pvs_bank_tbl[ssi] = pvs_bank_ids[bi][1]
+            pvs_lo_tbl[ssi] = addr & 0xFF
+            pvs_hi_tbl[ssi] = addr >> 8
+            pvs_banks[bi].extend(rec)
+        pvs_data0 = list(pvs_banks[0][pvs_hdr_sz:])
+        f.write('.segment "PVS0"\n')
+        f.write(f"pvs_bank:\n{byte_rows(pvs_bank_tbl)}\n")
+        f.write(f"pvs_ptr_lo:\n{byte_rows(pvs_lo_tbl)}\n")
+        f.write(f"pvs_ptr_hi:\n{byte_rows(pvs_hi_tbl)}\n")
+        if pvs_data0:
+            f.write(f"pvs_data0:\n{byte_rows(pvs_data0)}\n")
+        for idx in range(1, len(pvs_banks)):
+            if pvs_banks[idx]:
+                f.write(f'.segment "{pvs_bank_ids[idx][0]}"\n')
+                f.write(f"pvs_data{idx}:\n{byte_rows(list(pvs_banks[idx]))}\n")
+    pvs_tot = sum(len(b) for b in pvs_banks)
     print(f"wrote {path}: {len(verts)} verts, {len(segs)} segs, "
           f"{len(nodes)} nodes, {len(subsectors)} ss, {len(sectors)} sectors, "
-          f"{len(thing_kind)} things, {total}B")
+          f"{len(thing_kind)} things, {total}B (PVS {pvs_tot}B)")
 
 
 # ---------------------------------------------------------------- micro map --

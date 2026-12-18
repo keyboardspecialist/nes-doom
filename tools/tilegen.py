@@ -845,9 +845,13 @@ def ramp_base(bins):
     return base
 
 
-def derive_palettes(ramp_bases):
+def derive_palettes(ramp_bases, bridge_pal3=False):
     """Two hue ramps x two light levels:
-    palette 0/1 = ramp A light 0/1, palette 2/3 = ramp B light 0/1."""
+    palette 0/1 = ramp A light 0/1, palette 2/3 = ramp B light 0/1.
+    When bridge_pal3=True (E1M1 Option C), palette 3 becomes a warm+floor/ceil
+    bridge [0x0F, warm_mid, floor_lt, floor_dk] so sloped warm wall edges blend
+    pixel-for-pixel into gray/nukage floors and dithered ceilings with zero
+    black gaps."""
     pals = []
     for base in ramp_bases:
         for light in range(2):
@@ -861,6 +865,8 @@ def derive_palettes(ramp_bases):
                     pals.append(0x2D if hue == 0 else 0x0F)
                 else:
                     pals.append((r << 4) | hue)
+    if bridge_pal3:
+        pals[12:16] = [BACKDROP, ramp_bases[0][1], ramp_bases[1][1], ramp_bases[1][2]]
     return pals
 
 
@@ -898,29 +904,78 @@ def _bayer_wall(d, x, y):
     return _bayer_tone(t, x, y, spread=0.78)
 
 
-# 10-level smooth Bayer 4x4 floor gradient (0=horizon dark .. 9=near hangar)
-# Continuous step curve eliminates flat mid-gray bands; subtle floor-plate seams on near rows.
-FLOOR_TONES = (0.08, 0.20, 0.35, 0.52, 0.72, 0.94, 1.18, 1.42, 1.64, 1.82)
+# 10-level continuous per-pixel Bayer 4x4 floor gradient (0=horizon black .. 9=near hangar).
+# Stays strictly within indices {0, 3, 2} ($0F, $00, $10) so Palette 2 (cool/floor) and
+# Palette 3 (warm+floor bridge) render 100% bit-identical floor pixels on all rows 10..19.
+FLOOR_KNOTS = (0.00, 0.14, 0.32, 0.54, 0.78, 1.04, 1.32, 1.58, 1.82, 1.98)
+CEIL_KNOTS  = (0.00, 0.14, 0.30, 0.48)
 
 
 def _bayer_floor(level, x, y):
-    """10-level smooth Bayer 4x4 floor gradient with subtle hangar plate seams."""
+    """Continuous per-pixel vertical Bayer 4x4 floor gradient in {0, 3, 2}."""
     lvl = max(0, min(9, level))
-    t = FLOOR_TONES[lvl]
-    # Subtle horizontal floor-plate joint on near floor levels (rows 17-19)
-    if lvl >= 7 and y == 7:
-        t = max(0.0, t - 0.35)
-    elif lvl >= 8 and y == 0:
-        t = min(2.3, t + 0.12)
-    return _bayer_tone(t, x, y, spread=0.88)
+    if lvl == 0:
+        return 0
+    t0 = FLOOR_KNOTS[lvl - 1]
+    t1 = FLOOR_KNOTS[lvl]
+    t = t0 + (t1 - t0) * (y + 0.5) / 8.0
+    c = _bayer_tone(t, x, y, spread=0.98)
+    return 2 if c == 1 else c
 
 
 def _bayer_ceil(level, x, y):
-    """4-level subtle dark Bayer 4x4 ceiling gradient (0=black .. 3=fine dark)."""
-    if level <= 0:
+    """Continuous per-pixel vertical Bayer 4x4 ceiling gradient in {0, 3, 2}."""
+    lvl = max(0, min(3, level))
+    if lvl <= 0:
         return 0
-    tones = (0.0, 0.10, 0.24, 0.42)
-    return _bayer_tone(tones[min(3, level)], x, y, spread=0.90)
+    t_top = CEIL_KNOTS[lvl]
+    t_bot = CEIL_KNOTS[lvl - 1]
+    t = t_top + (t_bot - t_top) * (y + 0.5) / 8.0
+    c = _bayer_tone(t, x, y, spread=0.98)
+    return 2 if c == 1 else c
+
+
+def _bayer_warm_bridge(dark, x, y):
+    """Warm wall fill for Palette 3 bridge [0=$0F, 1=warm_mid, 2=floor_lt, 3=floor_dk].
+    Uses ONLY indices {0, 1} so floor colors never leak into warm walls:
+      dark=0 (bright warm): 15/16 warm_mid + 1/16 subtle grain
+      dark=1 (shaded warm):  9/16 warm_mid + 7/16 black (matches dark brown $17)."""
+    b = BAYER4[y & 3][x & 3]
+    if dark == 0:
+        return 1 if b >= 1 else 0
+    return 1 if b >= 7 else 0
+
+
+def build_slope_top_near_bank(ceil_lvl):
+    """Build 256-tile sloped top silhouette bank blending pixel-for-pixel into
+    continuous ceiling gradient level ceil_lvl (1..3):
+      slots 0, 1 ($00/$40, Pal 2): cool wall bright/dark + exact ceiling
+      slots 2, 3 ($80/$C0, Pal 3): warm wall bright/dark + exact ceiling."""
+    bk = bytearray()
+    for slot in range(4):
+        for a in range(8):
+            ka = SLOPE_K_MAP[a]
+            for b in range(8):
+                kb = SLOPE_K_MAP[b]
+                pix = [[0] * 8 for _ in range(8)]
+                for x in range(8):
+                    k = int(round(ka + (kb - ka) * (x + 0.5) / 8.0))
+                    edge_y = 8 - k
+                    for y in range(8):
+                        if y >= edge_y:
+                            if slot < 2:
+                                d = 0 if slot == 0 else 2
+                                if y == edge_y and 2 <= k < 8:
+                                    pix[y][x] = 0 if d >= 2 else 3
+                                else:
+                                    pix[y][x] = _bayer_wall(d, x, y)
+                            else:
+                                pix[y][x] = _bayer_warm_bridge(slot - 2, x, y)
+                        else:
+                            pix[y][x] = _bayer_ceil(ceil_lvl, x, y)
+                bk.extend(encode_tile(pix))
+    assert len(bk) // TILE_BYTES == 256
+    return bytes(bk)
 
 
 def texture_style_byte(slot_index, ramp):
@@ -1030,10 +1085,13 @@ def option_a_banks(flat_bank=60, wad_maps_128x64=None):
                 b0.extend(encode_tile(pix))
     assert len(b0) // TILE_BYTES == 256
 
-    # --- Banks 1..8: 8 exact floor-matched sloped bottom banks for cool walls ---
-    for fl_lvl in range(8):
-        bk = banks[1 + fl_lvl]
-        for d in range(4):
+    # --- Banks 1..8: 8 exact floor-matched sloped bottom banks (fl_lvl 2..9 = rows 12..19) ---
+    # Slots 0,1 ($00/$40, Pal 2): cool wall bright/dark + exact floor
+    # Slots 2,3 ($80/$C0, Pal 3): warm wall bright/dark + exact floor (ZERO black gap!)
+    for bi in range(8):
+        fl_lvl = bi + 2
+        bk = banks[1 + bi]
+        for slot in range(4):
             for a in range(8):
                 ka = SLOPE_K_MAP[a]
                 for b in range(8):
@@ -1043,15 +1101,16 @@ def option_a_banks(flat_bank=60, wad_maps_128x64=None):
                         k = int(round(ka + (kb - ka) * (x + 0.5) / 8.0))
                         for y in range(8):
                             if y < k:
-                                if y == k - 1 and 2 <= k < 8:
-                                    pix[y][x] = 0 if d >= 2 else 3
+                                if slot < 2:
+                                    d = 0 if slot == 0 else 2
+                                    if y == k - 1 and 2 <= k < 8:
+                                        pix[y][x] = 0 if d >= 2 else 3
+                                    else:
+                                        pix[y][x] = _bayer_wall(d, x, y)
                                 else:
-                                    pix[y][x] = _bayer_wall(d, x, y)
+                                    pix[y][x] = _bayer_warm_bridge(slot - 2, x, y)
                             else:
-                                if y == k and k > 0 and fl_lvl >= 3:
-                                    pix[y][x] = _bayer_floor(max(0, fl_lvl - 2), x, y)
-                                else:
-                                    pix[y][x] = _bayer_floor(fl_lvl, x, y)
+                                pix[y][x] = _bayer_floor(fl_lvl, x, y)
                     bk.extend(encode_tile(pix))
         assert len(bk) // TILE_BYTES == 256
 
@@ -1076,27 +1135,9 @@ def option_a_banks(flat_bank=60, wad_maps_128x64=None):
                 b9.extend(encode_tile(pix))
     assert len(b9) // TILE_BYTES == 256
 
-    # --- Bank 10: near cool-wall sloped top silhouette (blends into ceil lvl 2) ---
-    b10 = banks[10]
-    for d in range(4):
-        for a in range(8):
-            ka = SLOPE_K_MAP[a]
-            for b in range(8):
-                kb = SLOPE_K_MAP[b]
-                pix = [[0] * 8 for _ in range(8)]
-                for x in range(8):
-                    k = int(round(ka + (kb - ka) * (x + 0.5) / 8.0))
-                    edge_y = 8 - k
-                    for y in range(8):
-                        if y >= edge_y:
-                            if y == edge_y and 2 <= k < 8:
-                                pix[y][x] = 0 if d >= 2 else 3
-                            else:
-                                pix[y][x] = _bayer_wall(d, x, y)
-                        else:
-                            pix[y][x] = _bayer_ceil(2, x, y)
-                b10.extend(encode_tile(pix))
-    assert len(b10) // TILE_BYTES == 256
+    # --- Bank 10: near cool-wall sloped top silhouette (blends into ceil lvl 1, row 2) ---
+    banks[10].extend(build_slope_top_near_bank(1))
+    assert len(banks[10]) // TILE_BYTES == 256
 
     # --- Banks 11..59: Option C BX3D VQ Codebook (all 16 WAD textures x 5 slopes) ---
     # Logical tiles: 16 tex x 5 slopes x 4 shades x 16 u-phases x 8 v-rows = 40,960
@@ -1861,7 +1902,7 @@ def main():
         ap.error("pass --test, --game, or --wad")
     ramp_of, bins_a, bins_b = split_ramps(tex_bins)
     ramp_bases = [ramp_base(bins_a), ramp_base(bins_b)]
-    bg_palettes = derive_palettes(ramp_bases)
+    bg_palettes = derive_palettes(ramp_bases, bridge_pal3=bool(args.wad))
 
     tex_style = None
     light8 = None
@@ -1899,7 +1940,7 @@ def main():
                 palettes = list(bg_palettes)
                 if sec_floor_flat[sector_index].startswith("NUKAGE"):
                     palettes[8:16] = [0x0F, 0x3A, 0x2A, 0x1A,
-                                       0x0F, 0x2A, 0x1A, 0x0A]
+                                       0x0F, palettes[2], 0x2A, 0x1A]
                 sec_pal.extend(palettes)
                 continue
             merged = [{c: [0.0, 0.0, 0.0, 0.0] for c in (1, 2, 3)}
@@ -1933,10 +1974,10 @@ def main():
                 # Two used MMC5 ramps must not collapse to one hue.  Keep the
                 # local dominant warm fit and restore the global cool/gray fit.
                 bases[1] = ramp_bases[1]
-            palettes = derive_palettes(bases)
+            palettes = derive_palettes(bases, bridge_pal3=True)
             if sec_floor_flat[sector_index].startswith("NUKAGE"):
                 palettes[8:16] = [0x0F, 0x3A, 0x2A, 0x1A,
-                                   0x0F, 0x2A, 0x1A, 0x0A]
+                                   0x0F, palettes[2], 0x2A, 0x1A]
             sec_pal.extend(palettes)
     hud = None
     hud_bank_data = None
@@ -1952,15 +1993,13 @@ def main():
         data = data + hud_bank_data
         hud = (hud_nt, hud_ex, glyph_top, glyph_bottom)
         print(f"HUD: {len(tiles)} unique tiles in bank {flat_bank + 1}")
-        ebank = bytearray()
-        for t in edge_bank():
-            ebank.extend(t)
-        data = data + bytes(ebank.ljust(BANK_BYTES, b"\0"))
-        print(f"edges: 128 sloped tiles in bank {flat_bank + 2}")
-        assert len(data) == 63 * BANK_BYTES
+        # Banks 62-63 (window 0): exact ceiling-matched cool sloped top banks
+        # for rows 1 (ceil lvl 2) and 0 (ceil lvl 3); Bank 10 holds row 2 (lvl 1).
+        data = data + build_slope_top_near_bank(2) + build_slope_top_near_bank(3)
+        print(f"edges: ceiling-matched cool sloped top banks at 10, 62, 63")
+        assert len(data) == 64 * BANK_BYTES
         # Sprite pages are selected through retained $5130 bits and therefore
         # begin at 256KB (1KB pages 256-263), after the legacy 64-bank range.
-        data = data.ljust(64 * BANK_BYTES, b"\0")
         sprite_data, sprite_meta = build_sprites(args.wad)
         data += sprite_data
         print(f"sprites: {sprite_meta['world_pattern_count']} world patterns, "

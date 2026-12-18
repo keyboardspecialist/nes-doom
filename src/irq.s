@@ -48,9 +48,10 @@ irq_handler:
 
 .else
 
-.import push_run
 .ifdef E1M1
-.import hud_palettes
+.import push_ex_half, push_nt_half, hud_palettes
+.else
+.import push_run
 .endif
 
 irq_handler:
@@ -97,14 +98,17 @@ irq_handler:
     sta $2000
     lda #STATUS_MASK
     sta $2001           ; HUD uses BG only; weapon ends at line 159
-    pla
-    tax
     ; the mid-frame blank cleared MMC5 in-frame detection; the counter
     ; restarts from 0 when rendering resumes (~line 162), so phase 1 arms
     ; a RELATIVE compare measured to land the letterbox at line 199
     lda #SPLIT2_CMP
     sta MMC5_IRQ_CMP
     inc irq_phase
+    ; Push 16 ExRAM columns (rows 0..19) while PPU renders HUD (rows 20..24)
+    ; in ExAttr mode %01 (~22.5 scanlines, finishes ~line 185 well before 199).
+    jsr push_ex_half
+    pla
+    tax
     pla
     rti
 .else
@@ -138,9 +142,13 @@ irq_handler:
     sta $2001           ; letterbox begins
     lda #EXRAM_MODE_RAM
     sta MMC5_EXRAM_MODE
+.ifdef E1M1
+    jsr push_nt_half
+.else
     lda #IRQ_QUOTA
     sta push_quota
     jsr push_run
+.endif
     lda #%10001100      ; NMI on, preserve inc-32 until the handler restores it
     sta $2000
     pla
