@@ -145,6 +145,7 @@ WEAPON_SWITCH_REQ = $7872   ; Select edge latched by NMI
 SHOT_WEAPON_USED = $7873    ; weapon that fired the pending shot
 GAME_SKILL = $7874          ; skill bitmask: 1=Easy, 2=HMP (default), 4=UV
 GAME_SKILL_IDX = $7875      ; 0=Easy, 1=HMP, 2=UV
+TURN_HOLD = $7876           ; consecutive turning passes for Doom 2-speed turn
 SECTOR_LIGHT_RT = $7F20     ; 96 bytes ($7F20-$7F7F): mutable sector light 0..3
 XC_CX_HI  = $7880           ; 128B: cached projected screen column cx (hi)
 XC_STAMP  = $7A00           ; 128B: generation stamp (vang_gen)

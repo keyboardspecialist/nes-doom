@@ -112,7 +112,8 @@ PLAYER_RADIUS = 103         ; 6.4375 units (16 Doom units scaled by 0.4)
 .else
 PLAYER_RADIUS = 256         ; 16 world units in the synthetic map
 .endif
-TURN    = 512               ; BAM per pass (~2.8 deg)
+TURN_SLOW = $0300           ; BAM per pass on tap (~4.2 deg for fine aiming)
+TURN_FAST = $0700           ; BAM per pass when held (~9.8 deg, 3.5x faster)
 CEIL_NT  = 4                ; blank tile -> the backdrop IS the ceiling color
 CEIL_EX  = FLAT_BANK | $80  ; palette bits irrelevant for a blank tile
 FLOOR_NT = 2
@@ -165,6 +166,8 @@ init_camera:
     sta pang
     lda #>PLAYER_ANG
     sta pang+1
+    lda #0
+    sta TURN_HOLD
     lda #$FF
     sta vang_gen            ; force full WRAM/BSS stamp clear on first frame
 .ifdef E1M1
@@ -358,27 +361,39 @@ consume_input:
     rts
 
 update_cam:
+    ; Doom-style 2-speed turning: tap Left/Right for crisp 4.2 deg aiming,
+    ; hold for 2+ passes to accelerate to 9.8 deg/pass (3.5x faster spin).
     lda joy_render
-    and #$40            ; Left: rotate CCW
-    beq :+
-    lda pang
+    and #$C0            ; Left ($40) or Right ($80)
+    beq @turn_reset
+    lda TURN_HOLD
+    cmp #2
+    bcs @turn_fast
+    inc TURN_HOLD
+    lda #>TURN_SLOW
+    bne @apply_turn
+@turn_fast:
+    lda #>TURN_FAST
+    bne @apply_turn
+@turn_reset:
+    lda #0
+    sta TURN_HOLD
+    beq @turn_done
+@apply_turn:
+    bit joy_render      ; V = bit 6 (Left/CCW), N = bit 7 (Right/CW)
+    bvc @turn_right
     clc
-    adc #<TURN
-    sta pang
-    lda pang+1
-    adc #>TURN
+    adc pang+1
     sta pang+1
-:   lda joy_render
-    and #$80            ; Right: rotate CW
-    beq :+
-    lda pang
+    jmp @turn_done
+@turn_right:
+    sta mtmp
+    lda pang+1
     sec
-    sbc #<TURN
-    sta pang
-    lda pang+1
-    sbc #>TURN
+    sbc mtmp
     sta pang+1
-:   ldy pang+1
+@turn_done:
+    ldy pang+1
     lda sin_lo,y
     sta vsin
     lda sin_hi,y
